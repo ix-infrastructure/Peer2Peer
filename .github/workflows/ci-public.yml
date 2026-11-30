@@ -217,6 +217,8 @@ jobs:
         run: node --test deploy/relay/backup-sh.test.mjs
       - name: "soak harness: its pass/fail checks"
         run: node --test scripts/soak/checks.test.mjs
+      - name: "compatibility matrix: npm registry propagation retries"
+        run: node --test scripts/compat/matrix.test.mjs
       - name: "install scripts (relay and client): shellcheck, PSScriptAnalyzer, dry runs, checksums"
         env:
           # The Linux runner has shellcheck and pwsh; there the linters must run, not skip.
