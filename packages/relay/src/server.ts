@@ -13,7 +13,7 @@
 // size or count cap,
 // and per-IP limits key IPv6 clients by /64.
 
-import { createCipheriv, createDecipheriv, createHmac, timingSafeEqual } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHmac, timingSafeEqual, type Cipher, type Decipher } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { isIPv4 } from "node:net";
 import type { Duplex } from "node:stream";
@@ -115,6 +115,15 @@ const DELIVERY_PAGE = 64;
 const HEARTBEAT_MS = 30_000;
 const MAX_ID_LEN = 128;
 const MAX_ACK_RIDS = 1024;
+/** How long a client has to send its request headers, and its whole request (docs/relay-capacity.md). */
+export const HEADERS_TIMEOUT_MS = 10_000;
+export const REQUEST_TIMEOUT_MS = 20_000;
+/** How often Node checks those two timeouts. */
+const CONNECTIONS_CHECK_MS = 2_000;
+/** Most rids one ack flush deletes in a transaction before it yields to the event loop. */
+const ACK_FLUSH_RIDS = 2048;
+/** Acked rids waiting at most; past it, onAck applies them at once. */
+const ACK_PENDING_MAX = 4 * ACK_FLUSH_RIDS;
 /** Gauges read store counts at most this often, so scrapes never scan tables. */
 const COUNTS_TTL_MS = 60_000;
 const WIRE_RID_RE = /^[A-Za-z0-9_-]{22}$/;
@@ -247,6 +256,8 @@ export class Relay {
   private readonly path: string;
   /** Per-process AES-128 key: the wire rid is the internal rid encrypted as one block (L3, N2). */
   private readonly ridKey = randomBytes(16);
+  private readonly ridCipher = createCipheriv("aes-128-ecb", this.ridKey, null).setAutoPadding(false);
+  private readonly ridDecipher = createDecipheriv("aes-128-ecb", this.ridKey, null).setAutoPadding(false);
   /**
    * Key for `src`, the stored keyed hash of a sender's IP bucket (N1). Held
    * ONLY in memory (N-M3): nothing on disk can link an envelope to a network.
@@ -264,6 +275,15 @@ export class Relay {
   private cachedCounts: { at: number; counts: StoreCounts };
   /** Event-loop delay, sampled only when `debugStats` is on. */
   private lagHist?: IntervalHistogram;
+  /**
+   * Acks not yet applied, per mailbox (internal rids). Clients ack each envelope in its own
+   * frame, and deleting each in its own SQLite transaction wrote about 12 WAL pages per
+   * envelope, as much as storing it (docs/relay-capacity.md). An ack has no reply, so the
+   * relay applies every ack that arrived in one event-loop turn in one transaction.
+   */
+  private readonly pendingAcks = new Map<string, { iss: string; did: string; rids: number[] }>();
+  private pendingAckRids = 0;
+  private ackFlush?: NodeJS.Immediate;
 
   constructor(opts: RelayOptions) {
     this.config = opts.config;
@@ -349,7 +369,13 @@ export class Relay {
     // ws's receiver stops reading the socket meanwhile (TCP backpressure), so
     // nothing queues up in relay memory.
     this.wss = new WebSocketServer({ noServer: true, maxPayload: L.frameBytes, perMessageDeflate: false, allowSynchronousEvents: false });
-    this.http = createServer((req, res) => this.onHttp(req, res));
+    // Slowloris: a socket that hasn't finished its request headers isn't a connection yet, so no
+    // per-address limit counts it. Node's defaults let it dribble headers for 60 s, checked every
+    // 30 s; the relay's requests are small GETs and WebSocket upgrades, so it gets HEADERS_TIMEOUT_MS.
+    this.http = createServer(
+      { headersTimeout: HEADERS_TIMEOUT_MS, requestTimeout: REQUEST_TIMEOUT_MS, connectionsCheckingInterval: CONNECTIONS_CHECK_MS },
+      (req, res) => this.onHttp(req, res),
+    );
     this.http.on("upgrade", (req, socket, head) => this.onUpgrade(req, socket, head));
   }
 
@@ -448,6 +474,8 @@ export class Relay {
         srv.closeAllConnections();
       });
     }
+    // Acks still waiting are applied before the store closes (an unapplied ack only means a redelivery).
+    while (this.pendingAcks.size > 0) this.flushAcks();
     this.store.close();
     this.log.info("relay stopped");
   }
@@ -733,6 +761,7 @@ export class Relay {
         byIss: this.byIss.size,
         perIp: this.perIp.size,
         unauthPerIp: this.unauthPerIp.size,
+        pendingAckRids: this.pendingAckRids,
         limiterKeys,
       },
       links: { open: this.links.size, reservedBytes: this.links.reservedBytes },
@@ -1388,19 +1417,29 @@ export class Relay {
   private wireRid(rid: number): string {
     const block = Buffer.alloc(16);
     block.writeBigUInt64BE(BigInt(rid), 0);
-    const c = createCipheriv("aes-128-ecb", this.ridKey, null).setAutoPadding(false);
-    return Buffer.concat([c.update(block), c.final()]).toString("base64url");
+    return this.aesBlock(this.ridCipher, block).toString("base64url");
   }
 
   /** The internal rid of a wire rid, or undefined when it isn't one this process issued. */
   private ridFromWire(wire: string): number | undefined {
     const bytes = Buffer.from(wire, "base64url");
     if (bytes.length !== 16) return undefined;
-    const d = createDecipheriv("aes-128-ecb", this.ridKey, null).setAutoPadding(false);
-    const block = Buffer.concat([d.update(bytes), d.final()]);
+    const block = this.aesBlock(this.ridDecipher, bytes);
     if (!block.subarray(8).equals(Buffer.alloc(8))) return undefined;
     const rid = block.readBigUInt64BE(0);
     return rid <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(rid) : undefined;
+  }
+
+  /**
+   * One AES-128 block through the long-lived rid cipher or decipher. ECB without padding keeps
+   * no state between blocks, so each 16-byte update returns its block at once and final() is
+   * never needed. Making a cipher per rid cost about 7% of the relay's CPU under load
+   * (docs/relay-capacity.md).
+   */
+  private aesBlock(c: Cipher | Decipher, block: Buffer): Buffer {
+    const out = c.update(block);
+    if (out.length !== 16) throw new Error("rid cipher out of step");
+    return out;
   }
 
   /** N1: the stored tag of a sender's IP bucket, keyed per process. */
@@ -1427,6 +1466,10 @@ export class Relay {
     // 1. Parses, ≤ 64 KiB, and env.to/tdid match the routing fields.
     const size = Buffer.byteLength(envJws, "utf8");
     if (size > this.config.limits.envelopeBytes) return result("too-large");
+    // The per-sender budget before any parsing: env.from must be this connection's userId (below),
+    // so a send past it can only be refused. Decoding it first let 1,000 cheap identities on 200
+    // addresses fill the relay's CPU with sends it then refused (docs/relay-capacity.md).
+    if (!this.limiters.sends.has(auth.iss)) return result("rate-limited");
     let env: OuterEnvelope;
     try {
       env = this.crypto.parseOuterEnvelope(envJws);
@@ -1454,6 +1497,14 @@ export class Relay {
     L.sends.take(env.from);
     L.sendBytesConn.take(connKey, size);
     L.sendBytesIp.take(conn.ip, size);
+    // A send without a cap is a first contact (step 4): its own limits are checked here too, before
+    // the signature, so a contact flood is refused for the price of a parse. Checked after the
+    // signature, 1,000 identities on 200 addresses kept the relay's CPU full with signature checks
+    // on contacts it then refused (docs/relay-capacity.md). Only the charge waits for step 4.
+    if (capJws === undefined) {
+      if (env.kind !== "contact") return result("undeliverable");
+      if (!L.contactSender.has(env.from) || !L.contactPair.has(`${env.from}\n${to}`) || !L.contactIp.has(conn.ip)) return result("rate-limited");
+    }
 
     // 2. fcert (§2.3 rules 1–5) and the envelope signature under fcert.spk.
     // An fcert byte-identical to the authenticated cert was verified at auth.
@@ -1477,6 +1528,8 @@ export class Relay {
     // last resort: normally eviction keeps the store under storeMaxBytes.
     const src = this.srcTag(conn.ip);
     const quota = (): ErrorCode | undefined => {
+      // Acked bytes waiting for their flush don't count against the hard ceiling: settle them first.
+      if (this.storedBytes + size > this.config.limits.storeHardMaxBytes) while (this.pendingAcks.size > 0) this.flushAcks();
       if (this.storedBytes + size > this.config.limits.storeHardMaxBytes) return "undeliverable";
       if (!this.limiters.sourceAccepted.has(conn.ip, size)) return "rate-limited";
       return undefined;
@@ -1553,25 +1606,31 @@ export class Relay {
    */
   private storeAndDeliver(to: string, tdid: string, env: string, size: number, now: number, src: string): void {
     const L = this.config.limits;
+    // Acks waiting for their flush are applied first, in this same transaction (one commit), so
+    // the quotas and eviction below never count bytes a receiver already acked.
+    const acks = this.takeAcks(Infinity);
     try {
       this.store.transaction(() => {
+        const acked = this.applyAcks(acks);
         let evicted = 0;
         // N-M2: a source over its stored-bytes share loses its own oldest first.
         const forSource = this.store.sourceBytes(src) + size - L.sourceMaxBytes;
         if (forSource > 0) evicted += this.store.evictSource(src, forSource);
         const forRecipient = this.store.bytesForRecipient(to) + size - L.recipientMaxBytes;
         if (forRecipient > 0) evicted += this.store.evictRecipient(to, forRecipient, this.evictPolicy(L.recipientMaxBytes, src));
-        const global = this.storedBytes - evicted + size - L.storeMaxBytes;
+        const global = this.storedBytes - acked - evicted + size - L.storeMaxBytes;
         if (global > 0) evicted += this.store.evictGlobal(global, this.evictPolicy(L.storeMaxBytes, src));
         const { droppedBytes } = this.store.putEnvelope(
           { to, tdid, env, size, receivedAt: now, src },
           { maxEnvelopes: L.mailboxEnvelopes, maxBytes: L.mailboxBytes },
         );
-        this.storedBytes = Math.max(0, this.storedBytes - evicted + size - droppedBytes);
+        this.storedBytes = Math.max(0, this.storedBytes - acked - evicted + size - droppedBytes);
         if (evicted > 0) this.metrics.inc("envelopes_evicted");
       });
     } catch (e) {
       this.log.error("store failed", { error: (e as Error).message });
+      // The acks rolled back with it: they go back to the queue for their own flush.
+      this.requeueAcks(acks);
       return;
     }
     for (const c of this.byMailbox.get(mboxKey(to, tdid)) ?? []) this.pump(c);
@@ -1623,10 +1682,90 @@ export class Relay {
       const rid = this.ridFromWire(r);
       if (rid !== undefined) internal.push(rid);
     }
+    if (internal.length === 0) return;
+    // Applied with every other ack of this event-loop turn, in one transaction (flushAcks).
     // Scoped to this connection's mailbox by the store.
-    const { bytes } = this.store.ackEnvelopes(auth.iss, auth.did, internal);
-    this.storedBytes = Math.max(0, this.storedBytes - bytes);
+    const key = mboxKey(auth.iss, auth.did);
+    const q = this.pendingAcks.get(key);
+    if (q) for (const rid of internal) q.rids.push(rid);
+    else this.pendingAcks.set(key, { iss: auth.iss, did: auth.did, rids: internal });
+    this.pendingAckRids += internal.length;
+    this.ackFlush ??= setImmediate(() => this.flushAcks());
+    // Backpressure: past ACK_PENDING_MAX the acks are applied now, before the relay reads this
+    // connection's next frame, as they were before batching. Acks can't pile up in memory
+    // faster than they are applied (an ack flood, or a fast drain outrunning its own acks).
+    while (this.pendingAckRids >= ACK_PENDING_MAX) this.flushAcks();
   }
+
+  /**
+   * Deletes acked envelopes: the acks queued since the last flush, in one transaction of at
+   * most ACK_FLUSH_RIDS rids, then yields if more are waiting. A stored envelope applies
+   * whatever is waiting first, in its own transaction (storeAndDeliver), and the hard ceiling
+   * settles them before refusing, so no limit or eviction counts acked bytes. Until applied, an
+   * acked envelope is still stored, so at worst a reconnecting client gets it again (§5.4
+   * redelivery; its replay window drops it).
+   */
+  private flushAcks(): void {
+    if (this.ackFlush) clearImmediate(this.ackFlush);
+    this.ackFlush = undefined;
+    const batch = this.takeAcks(ACK_FLUSH_RIDS);
+    if (this.pendingAcks.size > 0) this.ackFlush = setImmediate(() => this.flushAcks());
+    if (batch.length === 0) return;
+    // A failed flush is retried once; then its acks are dropped (the envelopes are redelivered,
+    // §5.4) and the byte counter is re-read from the store, so it never keeps counting them.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        let bytes = 0;
+        this.store.transaction(() => {
+          bytes = this.applyAcks(batch);
+        });
+        this.storedBytes = Math.max(0, this.storedBytes - bytes);
+        return;
+      } catch (e) {
+        if (attempt < 2) continue;
+        this.log.error("ack failed; the acked envelopes will be redelivered", { error: (e as Error).message });
+        try {
+          this.storedBytes = this.store.envelopeTotals().bytes;
+        } catch {}
+        return;
+      }
+    }
+  }
+
+  /** Removes up to `max` waiting rids from the ack queue, as a batch for applyAcks. */
+  private takeAcks(max: number): { iss: string; did: string; rids: number[] }[] {
+    const batch: { iss: string; did: string; rids: number[] }[] = [];
+    let n = 0;
+    for (const [key, a] of this.pendingAcks) {
+      if (n >= max) break;
+      const take = a.rids.length <= max - n ? a.rids : a.rids.splice(0, max - n);
+      if (take === a.rids) this.pendingAcks.delete(key);
+      batch.push({ iss: a.iss, did: a.did, rids: take });
+      n += take.length;
+    }
+    this.pendingAckRids -= n;
+    return batch;
+  }
+
+  /** Deletes a batch of acked envelopes, each scoped to its mailbox; inside a transaction. Returns the bytes freed. */
+  private applyAcks(batch: readonly { iss: string; did: string; rids: number[] }[]): number {
+    let bytes = 0;
+    for (const a of batch) bytes += this.store.ackEnvelopes(a.iss, a.did, a.rids).bytes;
+    return bytes;
+  }
+
+  /** Puts a batch back at the front of the queue (its transaction rolled back), for the next flush. */
+  private requeueAcks(batch: readonly { iss: string; did: string; rids: number[] }[]): void {
+    for (const a of batch) {
+      const key = mboxKey(a.iss, a.did);
+      const q = this.pendingAcks.get(key);
+      if (q) q.rids.unshift(...a.rids);
+      else this.pendingAcks.set(key, { iss: a.iss, did: a.did, rids: [...a.rids] });
+      this.pendingAckRids += a.rids.length;
+    }
+    this.ackFlush ??= setImmediate(() => this.flushAcks());
+  }
+
 
   // -------------------------------------------------------------------------
   // §5.3 revoke

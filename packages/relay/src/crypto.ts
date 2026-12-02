@@ -353,6 +353,12 @@ function checkTimes(iat: number, exp: number, maxTtl: number, now: number): void
   if (now >= exp) err("expired");
 }
 
+/**
+ * What parseOuterEnvelope decoded, for verifyEnvelope: kept beside the returned object, never on
+ * it, so nothing a caller can set on an OuterEnvelope changes which bytes are verified.
+ */
+const parsedEnvelopes = new WeakMap<OuterEnvelope, { jws: string; kid: string; signingInput: Uint8Array; signature: Uint8Array }>();
+
 function decode(jws: unknown, typ: string, maxBytes: number): DecodedJws {
   if (typeof jws !== "string") err("malformed", "JWS must be a string");
   if (jws.length > maxBytes) err("too-large");
@@ -553,6 +559,7 @@ export function createRelayCrypto(opts: RelayCryptoOptions = {}): RelayCrypto {
       };
       if (!self.isUserId(env.from) || !self.isUserId(env.to)) err("malformed", "bad userId");
       if (!self.isDeviceId(env.fdid) || !self.isDeviceId(env.tdid)) err("malformed", "bad device id");
+      parsedEnvelopes.set(env, { jws, kid: d.header.kid, signingInput: d.signingInput, signature: d.signature });
       return env;
     },
 
@@ -560,6 +567,15 @@ export function createRelayCrypto(opts: RelayCryptoOptions = {}): RelayCrypto {
       // TODO(phase2-wire): core/v3's outer-envelope signature check against fcert.
       if (fcert.iss !== env.from) err("mismatch", "fcert.iss != from");
       if (fcert.did !== env.fdid || env.kid !== env.fdid) err("mismatch", "fcert.did, fdid and kid differ");
+      // The JWS was decoded (typ checked, kid read) by parseOuterEnvelope: verify over those exact
+      // bytes instead of decoding a second time. Base64url decoding a 64 KiB envelope again cost as
+      // much as the signature check (bench/load.mjs). Anything else, such as an object built
+      // outside parseOuterEnvelope or one whose `jws` changed since, takes the full path.
+      const parsed = parsedEnvelopes.get(env);
+      if (parsed !== undefined && parsed.jws === env.jws && parsed.kid === env.fdid) {
+        if (!ed25519VerifyStrict(parsed.signature, parsed.signingInput, fcert.spk)) err("bad-signature");
+        return;
+      }
       verifyJwsNative(env.jws, TYP_MSG, env.fdid, fcert.spk, MAX_ENVELOPE_BYTES);
     },
 

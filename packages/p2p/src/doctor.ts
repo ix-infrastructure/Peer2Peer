@@ -21,6 +21,11 @@
 // bounded (P2P_DOCTOR_TIMEOUT_MS, default 5 s, never more than the connect
 // timeout), and so is every local step, so the command can't hang. Nothing
 // secret is ever in the output: no keys, caps, invite or link codes, envelopes.
+//
+// For this device it ends with "Where your data goes" (dataFlow): what travels end-to-end
+// encrypted and what a relay still sees, where message history is kept, and per project the graph
+// target (projects.ts graphTarget's rule, as `p2p project show` prints it) and that Ix keeps what it
+// gets in plaintext.
 
 import { readdirSync, statSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
@@ -41,6 +46,7 @@ import {
   sanitizePeerText,
   TYP3,
   unfriendApplies,
+  pendingHeadSenders,
   refreshIdentity as coreRefreshIdentity,
   type ChainFetcher,
   type IdentityView,
@@ -53,7 +59,16 @@ import { defaultRelays } from "./config.js";
 import { CliError } from "./errors.js";
 import { readCapped, RelayConnection } from "./relay-client.js";
 import { rosterAudience, sessionRef } from "./sessions.js";
-import type { PeerStatusRec } from "./state.js";
+import { EVENT_RETENTION_MS, type PeerStatusRec } from "./state.js";
+import { enabledNamespaces } from "./extensions.js";
+import { extIxInstalled, ixBinary, ixDeclined, IX_INSTALL_URL, ixInstallLine, ixMemorySupport, ixVersion, runIx } from "./ix-local.js";
+import { identityHere, personHere } from "./projects.js";
+import { keyStoreStatus, type KeyStoreStatus } from "./keystore.js";
+import { sandboxFix, sandboxReport } from "./sandbox.js";
+import { graphMemoryReport, type GraphMemoryDoc } from "./graph-memory.js";
+import { graphMemoryEnabled } from "./config.js";
+import { historySettings } from "./history.js";
+import { graphPlaintextNote, graphTargetLine, listProjects, localGraphEndpoint, projectOf, projectsDoc, projectGraphTarget, sessionWorkdir, type GraphTarget } from "./projects.js";
 
 export type CheckStatus = "ok" | "fail" | "unknown";
 
@@ -76,6 +91,51 @@ export interface DoctorResult {
   devices?: PeerDevice[];
   /** About a user: the known features one of you has and the other lacks. */
   unavailable?: { theyLack: string[]; weLack: string[] };
+  /** This device: where each kind of data goes ("Where your data goes"). */
+  dataFlow?: DataFlow;
+}
+
+/** The threat model, which lists everything a relay sees. */
+export const THREAT_MODEL_DOC = "docs/security/threat-model.md";
+/** What is encrypted and what isn't, on one page. */
+export const ENCRYPTION_DOC = "docs/security/encryption.md";
+/**
+ * Some of what a relay sees besides an envelope's ciphertext (the threat model, "What each party can
+ * see", has the full list): never read as complete.
+ */
+export const RELAY_METADATA: readonly string[] = [
+  "who may reach whom (capabilities)",
+  "which mailboxes send to which",
+  "sizes",
+  "timing",
+  "each envelope's kind and session id",
+  "IP addresses",
+  "your public identity document",
+  "on a members-only relay that admits a circle's members, that circle's signed chain (its name, owner, admins and members)",
+];
+
+/**
+ * Where each kind of data goes, as `p2p doctor` says it for this device. Facts, not checks: the
+ * graph targets come from projects.ts (graphTarget's rule, the same as `p2p project show`).
+ */
+export interface DataFlow {
+  /** Messages, statuses, receipts, rosters and Ix items shared with peers: end-to-end encrypted envelopes. */
+  wire: { encryption: "end-to-end"; relaysSee: "ciphertext and metadata"; /** Some of it, not all: `doc` has the full list. */ metadata: readonly string[]; doc: string };
+  /** Message history (history.ts): never leaves this device; sealed at rest, with its key beside it. */
+  history: { where: "this device only"; recording: boolean; encryptedAtRest: true; keyBesideIt: true; eventLogPlaintextDays: number };
+  /**
+   * Graph memory (graph-memory.ts): on only with Ix, the Ix extension, and an Ix with a local `ix note`.
+   * `on` is "unknown" when the doctor couldn't tell (`ix --help` didn't answer in time): `p2p watch`
+   * may still be writing, and `detail` says what it wrote and queued so far.
+   */
+  graphMemory: { on: boolean | "unknown"; detail: string };
+  /** Each project's graph target (the project here first), at most MAX_GRAPH_ROWS of them. */
+  graphs: { id: string; name: string; here: boolean; target: GraphTarget; line: string; plaintext: string }[];
+  /** Projects not listed past MAX_GRAPH_ROWS. */
+  graphsNotListed: number;
+  /** Whether any listed project's target is a shared (cloud) graph. None today: every target is local. */
+  anyShared: boolean;
+  doc: string;
 }
 
 export interface DoctorOptions {
@@ -166,13 +226,13 @@ export interface HttpProbe {
 }
 
 /** One bounded GET (the relay's document API), with its latency and the server's Date header. */
-export async function httpProbe(url: string, timeoutMs: number, opts: { maxBody?: number } = {}): Promise<HttpProbe> {
+export async function httpProbe(url: string, timeoutMs: number, opts: { maxBody?: number; noRedirect?: boolean } = {}): Promise<HttpProbe> {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs);
   t.unref?.();
   const t0 = Date.now();
   try {
-    const res = await fetch(url, { signal: ctl.signal, headers: { accept: "application/json" } });
+    const res = await fetch(url, { signal: ctl.signal, headers: { accept: "application/json" }, ...(opts.noRedirect ? { redirect: "error" as const } : {}) });
     const t1 = Date.now();
     const date = res.headers.get("date");
     const serverMs = date ? Date.parse(date) : NaN;
@@ -480,7 +540,39 @@ async function circlesOf(app: App, ms: number): Promise<CircleSummary[]> {
   return (await bounded(listCircles(app), ms)).value ?? [];
 }
 
-async function deviceChecks(c: Checks, app: App, o: DoctorOptions, ms: number, reports: readonly RelayReport[]): Promise<void> {
+/**
+ * #78: newer versions of our own identity this device holds as pending heads, with the listed relays that
+ * sent them. While one of those relays doesn't answer, edits and the key holder's renewal are refused
+ * (App.ownPendingGuard), so the document can lapse: name the relays this probe couldn't reach, and the fix.
+ * Local data only (no refresh).
+ */
+async function pendingHeadsCheck(c: Checks, app: App, view: { head: { ver: number }; relays: readonly string[] }, reports: readonly RelayReport[], ms: number): Promise<void> {
+  const stored = (await bounded(app.store.getIdentity(app.userId), ms)).value;
+  if (!stored) return;
+  const above = pendingHeadSenders(stored).filter((p) => p.ver > view.head.ver && p.relays.some((r) => view.relays.includes(r)));
+  if (above.length === 0) return;
+  const newest = Math.max(...above.map((p) => p.ver));
+  const senders = [...new Set(above.flatMap((p) => p.relays.filter((r) => view.relays.includes(r))))];
+  const down = senders.filter((r) => reports.find((x) => x.relay === r)?.reachable === false);
+  const what = `this device holds version ${newest} of your identity, newer than its head (version ${view.head.ver}), from ${senders.join(", ")}`;
+  if (down.length === 0 && senders.some((r) => !reports.some((x) => x.relay === r))) {
+    c.add("pending-heads", "unknown", "newer versions of your identity", `${what}; not probed here`, "run `p2p doctor` again; if one of them stays unreachable, edits and renewals are refused until it answers or you remove it (`p2p relays remove <url>`)");
+    return;
+  }
+  if (down.length === 0) {
+    c.add("pending-heads", "ok", "newer versions of your identity", `${what}; ${senders.length === 1 ? "it answers" : "they answer"}, so your next edit or renewal fetches it`);
+    return;
+  }
+  c.add(
+    "pending-heads",
+    "fail",
+    "newer versions of your identity",
+    `${what}; ${down.join(", ")} ${down.length === 1 ? "doesn't" : "don't"} answer, so edits and renewing your identity document are refused until ${down.length === 1 ? "it answers" : "they answer"}`,
+    `wait for ${down.length === 1 ? "it" : "them"} to come back; if ${down.length === 1 ? "it is" : "they are"} gone for good, or no device of yours published that version: \`p2p relays remove ${down.join(" ")}\``,
+  );
+}
+
+async function deviceChecks(c: Checks, app: App, o: DoctorOptions, ms: number, reports: readonly RelayReport[]): Promise<DataFlow> {
   const view = (await bounded(app.view(app.userId), ms)).value;
   const name = view?.head.name ?? app.self?.name ?? "?";
   c.add("identity", "ok", "identity", `${displayAddress(app.userId, name)} on device ${app.did}${app.isKeyholder ? " (key holder)" : ""}`);
@@ -497,6 +589,7 @@ async function deviceChecks(c: Checks, app: App, o: DoctorOptions, ms: number, r
     else c.add("document", "ok", "identity document", `version ${view.head.ver}, fresh (expires in ${days(left)})`);
     if (view.forked) c.add("document-fork", "fail", "identity document history", "forked (two versions claim the same place)", "run `p2p identity republish` on a key holder: it merges the branches");
     if (view.rotations.length > 0) c.add("document-rotated", "fail", "identity", "this identity moved to a new key", "follow it: `p2p held` shows the move (approve it there), or re-link with `p2p link join <code> --rotated`");
+    await pendingHeadsCheck(c, app, view, reports, ms);
   }
   relayChecks(c, app, reports, view ? { hash: view.head.hash, ver: view.head.ver } : undefined);
   clockCheck(c, reports);
@@ -590,7 +683,173 @@ async function deviceChecks(c: Checks, app: App, o: DoctorOptions, ms: number, r
     );
   }
 
+  sandboxChecks(c, app);
+  const ix = await ixChecks(c, app, ms);
   await versionCheck(c, app, o, ms);
+  return dataFlowOf(app, ix);
+}
+
+/** "Where your data goes" for this device (no probes: what the code does, and this device's settings). */
+export function dataFlowOf(app: Pick<App, "env" | "home">, ix: Pick<DataFlow, "graphMemory" | "graphs" | "graphsNotListed">): DataFlow {
+  return {
+    wire: { encryption: "end-to-end", relaysSee: "ciphertext and metadata", metadata: RELAY_METADATA, doc: THREAT_MODEL_DOC },
+    history: { where: "this device only", recording: historySettings(app).enabled, encryptedAtRest: true, keyBesideIt: true, eventLogPlaintextDays: Math.round(EVENT_RETENTION_MS / 86_400_000) },
+    ...ix,
+    anyShared: ix.graphs.some((g) => g.target.kind === "shared"),
+    doc: ENCRYPTION_DOC,
+  };
+}
+
+
+// ---------------------------------------------------------------------------
+// The agents' sandboxes (sandbox.ts): whether Claude Code's and Codex's deny P2P_HOME
+
+/**
+ * One line per installed front end: does its agent's sandbox deny its commands read and write
+ * access to P2P_HOME? That is the boundary the CLI's own gates rest on (an agent running as you can
+ * otherwise read the key files). Read from the person's config files; nothing is written, and
+ * nothing of their contents is shown.
+ */
+export function sandboxChecks(c: Checks, app: App): void {
+  let r: ReturnType<typeof sandboxReport>;
+  try {
+    r = sandboxReport(app.env);
+  } catch {
+    return;
+  }
+  const fix = sandboxFix(personHere(app));
+  const rows = [
+    ["sandbox-claude", "Claude Code sandbox", r.claude] as const,
+    ["sandbox-codex", "Codex sandbox", r.codex] as const,
+  ];
+  for (const [id, title, s] of rows) {
+    if (!s.present && s.state !== "on") continue;
+    const notes = s.notes.length > 0 ? ` (${s.notes.join("; ")})` : "";
+    if (s.state === "on") c.add(id, s.notes.length > 0 ? "unknown" : "ok", title, `${s.detail}${notes}`, s.notes.length > 0 ? "see the note: it lets some commands past the deny" : undefined);
+    else if (s.state === "off") c.add(id, "fail", title, `${s.detail}${notes}`, `${fix}${r.declined ? " (you said no when `p2p setup` offered it)" : ""}`);
+    else c.add(id, "unknown", title, `${s.detail}${notes}`, s.state === "unavailable" ? "run your agent where its sandbox works (macOS, Linux, WSL2)" : `check ${s.settings}, then \`p2p sandbox\``);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Ix (epic #41): the local CLI, its backend, this checkout's map, and each project's graph target
+
+/** At most this many projects' graph targets are listed. */
+const MAX_GRAPH_ROWS = 10;
+
+/**
+ * The Ix section: the binary and its version, the local backend (reachable at the local endpoint),
+ * whether the project here is mapped, and the graph target of the project here and of each project
+ * with a policy ("local only" today). Without Ix nothing is a failure: Peer2Peer works without it.
+ * `ix` runs as ext-ix runs it (ix-local.ts): absolute path, allowlisted environment, the local
+ * endpoint pinned, read-only commands, bounded.
+ */
+export async function ixChecks(c: Checks, app: App, ms: number): Promise<Pick<DataFlow, "graphMemory" | "graphs" | "graphsNotListed">> {
+  const local = localGraphEndpoint(app.env, app.file);
+  const target = { endpoint: local };
+  const bin = ixBinary(app.env);
+  const on = enabledNamespaces(app.env, app.file).enabled.includes("ix");
+  let memory: DataFlow["graphMemory"];
+  if (!bin) {
+    memory = { on: false, detail: "off: Ix isn't installed" };
+    c.add(
+      "ix",
+      "unknown",
+      "Ix",
+      `the Ix CLI isn't installed: it is optional (Peer2Peer works without it; peers' Ix items show as plain text)${ixDeclined(app.file) ? ", and you said no to it at setup" : ""}`,
+      personHere(app)
+        ? `optional and recommended; Peer2Peer never installs it. To add it, run \`${ixInstallLine()}\` yourself (${IX_INSTALL_URL}), then \`p2p setup --ix\``
+        : `optional and recommended; installing it is your user's decision, never yours: ask your user whether they want it; they run \`${ixInstallLine()}\` in their own terminal, then \`p2p setup --ix\``,
+    );
+  } else {
+    const v = (await bounded(ixVersion(bin, app.env, target, ms), ms + 500)).value;
+    if (v) c.add("ix", "ok", "Ix", `ix ${v} (${bin})`);
+    else c.add("ix", "unknown", "Ix", `${bin} didn't answer \`ix --version\` in time`, "run `ix --version` in a terminal");
+    if (on) c.add("ix-extension", "ok", "Ix extension", "enabled: sessions can share Ix context");
+    else c.add("ix-extension", "unknown", "Ix extension", "not enabled", extIxInstalled(app.env) ? "`p2p extensions enable ix`" : "`npm i -g @peer2peer/ext-ix`, then `p2p extensions enable ix`");
+    memory = on ? await graphMemoryChecks(c, app, bin, target, ms) : { on: false, detail: "off: the Ix extension isn't enabled" };
+    // Never followed elsewhere: a loopback listener that redirects is not the local backend.
+    const h = await httpProbe(`${local}/v1/health`, ms, { noRedirect: true });
+    if (h.ok && h.status !== undefined && h.status < 500) c.add("ix-backend", "ok", "Ix backend", `reachable at ${local} (${h.ms} ms)`);
+    else c.add("ix-backend", "fail", "Ix backend", `nothing answers at ${local}${h.error ? `: ${h.error}` : h.status ? ` (HTTP ${h.status})` : ""}`, "start it with `ix docker start` (or set `ixEndpoint` in config.json to your local backend)");
+    const here = projectOf(sessionWorkdir(app.env));
+    if (here.kind === "git" && h.ok) {
+      const st = (await bounded(runIx(bin, ["status", "--format", "json", "--root", here.root], { env: app.env, target, cwd: here.root, timeoutMs: ms }), ms + 500)).value;
+      let mapped: boolean | undefined;
+      try {
+        const j = st && st.code === 0 ? (JSON.parse(st.stdout) as { graphCompleted?: unknown }) : undefined;
+        mapped = j ? j.graphCompleted === true : undefined;
+      } catch {
+        mapped = undefined;
+      }
+      if (mapped === true) c.add("ix-workspace", "ok", "Ix workspace", `${here.name} is mapped`);
+      else if (mapped === false) c.add("ix-workspace", "unknown", "Ix workspace", `${here.name} isn't mapped yet`, `run \`ix map\` in ${here.root}`);
+      else c.add("ix-workspace", "unknown", "Ix workspace", `couldn't tell whether ${here.name} is mapped`, "run `ix status` in it");
+    }
+  }
+  // Graph targets: the project here first, then each project with a policy.
+  const doc = (await bounded(projectsDoc(app), ms)).value ?? { v: 1 as const, projects: {} };
+  const here = projectOf(sessionWorkdir(app.env));
+  const rows: { id: string; name: string; repoPrivate?: true }[] = [{ id: here.id, name: here.name, ...(here.repoPrivate ? { repoPrivate: true as const } : {}) }];
+  const all = (await bounded(listProjects(app), ms)).value ?? [];
+  for (const p of all) if (!rows.some((r) => r.id === p.id)) rows.push({ id: p.id, name: p.name });
+  const graphs: DataFlow["graphs"] = [];
+  for (const r of rows.slice(0, MAX_GRAPH_ROWS)) {
+    const t = projectGraphTarget(app, r, doc);
+    const line = graphTargetLine(t);
+    graphs.push({ id: r.id, name: peer(r.name), here: r.id === here.id, target: t, line, plaintext: graphPlaintextNote(t) });
+    c.add(`graph:${r.id}`, "ok", `graph of project ${peer(r.name)}${r.id === here.id ? " (here)" : ""}`, line);
+  }
+  const more = Math.max(0, rows.length - MAX_GRAPH_ROWS);
+  if (more > 0) c.add("graph:more", "ok", "graphs of other projects", `${more} more not listed (run \`p2p project show\` in each)`);
+  return { graphMemory: memory, graphs, graphsNotListed: more };
+}
+
+/**
+ * Graph memory (graph-memory.ts): whether this Ix has the OSS `ix note` (local) or Ix Pro's (cloud,
+ * so memory stays off), and what `p2p watch` wrote, queued and dropped. Never a failure: Peer2Peer
+ * works without it.
+ */
+async function graphMemoryChecks(c: Checks, app: App, bin: string, target: { endpoint: string }, ms: number): Promise<DataFlow["graphMemory"]> {
+  if (!graphMemoryEnabled(app.env, app.home)) {
+    c.add("ix-memory", "ok", "Ix graph memory", 'off ("ixMemory": false in config.json, or P2P_IX_MEMORY=0)');
+    return { on: false, detail: 'off ("ixMemory": false in config.json, or P2P_IX_MEMORY=0)' };
+  }
+  const support = (await bounded(ixMemorySupport(bin, app.env, target, ms), ms + 500)).value;
+  const doc = (await bounded(graphMemoryReport(app), ms)).value;
+  const counts = doc ? `${doc.written} written, ${doc.queue.length} queued` : "nothing written yet";
+  const dropped = doc ? Object.entries(doc.dropped).filter(([, n]) => n > 0) : [];
+  if (support === "oss") c.add("ix-memory", "ok", "Ix graph memory", `on: sessions' records, statuses and edited files go to the local graph only (${target.endpoint}); ${counts}`);
+  else if (support === "pro") c.add("ix-memory", "unknown", "Ix graph memory", "off: Ix Pro is installed, and its `ix note` writes to your cloud org; Peer2Peer keeps graph writes local", "use an Ix without Pro for local notes (or leave it off)");
+  else if (support === "none") c.add("ix-memory", "unknown", "Ix graph memory", "off: this Ix has no local `ix note` (it came after Ix 0.13.0)", "upgrade Ix (`ix upgrade`)");
+  else c.add("ix-memory", "unknown", "Ix graph memory", `couldn't tell whether this Ix has a local \`ix note\`; ${counts}`, "run `ix --help` in a terminal");
+  if (dropped.length > 0) {
+    const total = dropped.reduce((a, [, n]) => a + n, 0);
+    c.add("ix-memory-dropped", "unknown", "Ix graph memory dropped", `${total} item${total === 1 ? "" : "s"} not written (${dropped.map(([r, n]) => `${peer(r)}: ${n}`).join(", ")})`, "best effort: each reason is counted; the queue holds 64 items");
+  }
+  if (doc?.unavailable && support === "oss") {
+    // Who holds the local endpoint's port wasn't this user (ext-ix listener.ts): say what to do.
+    const fix =
+      doc.unavailable.reason === "ix_listener"
+        ? `start your Ix backend (\`ix docker start\`); if another user's process holds the port, use a port of yours (\`ixEndpoint\` in config.json). On Linux, Docker's port proxy runs as root: if this machine's Docker is only yours, set "ixTrustRootListener": true in config.json (by hand)`
+        : undefined;
+    c.add("ix-memory-last", "unknown", "Ix graph memory", `last stopped: ${peer(doc.unavailable.message, 300)}`, fix);
+  }
+  if (app.file.ixTrustRootListener === true) c.add("ix-memory-root", "ok", "Ix graph memory", 'a root-owned listener on the local port counts as yours ("ixTrustRootListener": true in config.json)');
+  return graphMemoryState(support, doc, target.endpoint);
+}
+
+/**
+ * Graph memory's state for "Where your data goes", from what Ix answered (`support`: undefined when it
+ * didn't in time) and what `p2p watch` recorded. Not knowing is "unknown", never "off": the watch
+ * asks Ix itself and may be writing.
+ */
+export function graphMemoryState(support: "oss" | "pro" | "none" | undefined, doc: Pick<GraphMemoryDoc, "written" | "queue"> | undefined, endpoint: string): DataFlow["graphMemory"] {
+  if (support === "oss") return { on: true, detail: `on: your sessions in shared projects are recorded in the local graph only (${endpoint})` };
+  if (support === "pro") return { on: false, detail: "off: Ix Pro is installed (its `ix note` writes to the cloud), so nothing is written" };
+  if (support === "none") return { on: false, detail: "off: this Ix has no local `ix note`" };
+  const counts = doc ? `${doc.written} written, ${doc.queue.length} queued` : "nothing written yet";
+  return { on: "unknown", detail: `unknown: couldn't tell whether this Ix has a local \`ix note\`; ${counts} (to the local graph only, ${endpoint})` };
 }
 
 // ---------------------------------------------------------------------------
@@ -774,6 +1033,24 @@ async function userChecks(c: Checks, app: App, userId: string, ms: number, mine:
 
 // ---------------------------------------------------------------------------
 
+/** Where this device's keys are kept (`p2p keys backend`), and whether they could be read. Never a secret. */
+function keyStorageCheck(c: Checks, ks: KeyStoreStatus): void {
+  const store = ks.keys === "keychain" ? `${ks.keychain.label} (item ${ks.item?.service})` : "files in P2P_HOME (cli/keys.json, 0600)";
+  if (ks.keys === "none") {
+    c.add("key-storage", "ok", "key storage", `no keys here yet; new ones go to ${ks.configured === "keychain" ? ks.keychain.label : "files in P2P_HOME"}`);
+    return;
+  }
+  if (!ks.readable) {
+    c.add("key-storage", "fail", "key storage", `${store}: the keys can't be read${ks.problem ? ` (${errText(ks.problem)})` : ""}`, ks.keys === "keychain" ? "unlock the keychain (or install its tool) and run the command again; nothing makes new keys in their place" : "check cli/keys.json in P2P_HOME");
+    return;
+  }
+  if (ks.problem) {
+    c.add("key-storage", "unknown", "key storage", `${store}, readable; ${errText(ks.problem)}`, ks.leftovers?.length && !/hasn't finished|stay in the keychain/.test(ks.problem) ? "run any p2p command that isn't read-only (`p2p whoami`): it removes them" : "run `p2p keys backend keychain` (or `p2p keys backend file`) in your own terminal");
+    return;
+  }
+  c.add("key-storage", "ok", "key storage", `${store}, readable${ks.keys === "file" && ks.keychain.available ? `; \`p2p keys backend keychain\` moves them into ${ks.keychain.label}` : ""}`);
+}
+
 export function summarize(checks: readonly Check[]): DoctorResult["summary"] {
   return {
     ok: checks.filter((x) => x.status === "ok").length,
@@ -800,7 +1077,21 @@ export async function doctor(app: App, o: DoctorOptions): Promise<DoctorResult> 
   app.tun.requestTimeoutMs = ms;
   const c = new Checks();
   const scope: DoctorResult["scope"] = o.user !== undefined ? "user" : "device";
-  const hasIdentity = await app.load(false).catch(() => false);
+  let loadError: unknown;
+  const hasIdentity = await app.load(false).catch((e: unknown) => {
+    loadError = e;
+    return false;
+  });
+  // Where the keys are kept, and whether they could be read (keystore.ts): first, since nothing else works without them.
+  const ks = keyStoreStatus(app.home);
+  // About another user only when they can't be read (nothing about them can be checked then).
+  if (scope === "device" || (ks.keys !== "none" && !ks.readable)) keyStorageCheck(c, ks);
+  if (!hasIdentity && ks.keys !== "none" && identityHere(app.home)) {
+    c.add("identity", "fail", "identity", `this device holds an identity, but it couldn't be loaded: ${errText(loadError ?? ks.problem)}`, ks.keys === "keychain" ? "unlock the keychain (or install its tool), then run `p2p doctor` again; p2p never makes new keys in their place" : `check ${app.home}/cli/keys.json`);
+    await versionCheck(c, app, o, ms);
+    if (scope === "device") sandboxChecks(c, app);
+    return { scope, version: o.version, ...(o.user !== undefined ? { user: { input: o.user } } : {}), checks: c.list, summary: summarize(c.list) };
+  }
   if (!hasIdentity) {
     c.add("identity", "fail", "identity", "this device has no Peer2Peer identity yet", "run `/peers setup` in Claude Code (or `p2p setup`), then `/peers join <code>` with a code from a friend");
     let relays: string[];
@@ -812,12 +1103,13 @@ export async function doctor(app: App, o: DoctorOptions): Promise<DoctorResult> 
     if (relays.length === 0) c.add("relays", "unknown", "relays", "no relays configured yet", "`p2p setup --relay <wss://…>` picks one");
     else relayChecks(c, app, await probeRelays(app, relays, ms, false), undefined);
     await versionCheck(c, app, o, ms);
+    if (scope === "device") sandboxChecks(c, app);
     return { scope, version: o.version, ...(o.user !== undefined ? { user: { input: o.user } } : {}), checks: c.list, summary: summarize(c.list) };
   }
   const reports = await probeRelays(app, app.relays, ms, true, app.userId);
   if (scope === "device") {
-    await deviceChecks(c, app, o, ms, reports);
-    return { scope, version: o.version, checks: c.list, summary: summarize(c.list) };
+    const dataFlow = await deviceChecks(c, app, o, ms, reports);
+    return { scope, version: o.version, checks: c.list, summary: summarize(c.list), dataFlow };
   }
   // About a user: who they are first (a userId needn't be known yet).
   const input = o.user!.trim();
@@ -836,8 +1128,8 @@ export async function doctor(app: App, o: DoctorOptions): Promise<DoctorResult> 
     return { scope, version: o.version, user: { input }, checks: c.list, summary: summarize(c.list) };
   }
   if (userId === app.userId) {
-    await deviceChecks(c, app, o, ms, reports);
-    return { scope: "device", version: o.version, user: { input, userId, address: await app.addressOf(userId) }, checks: c.list, summary: summarize(c.list) };
+    const dataFlow = await deviceChecks(c, app, o, ms, reports);
+    return { scope: "device", version: o.version, user: { input, userId, address: await app.addressOf(userId) }, checks: c.list, summary: summarize(c.list), dataFlow };
   }
   // This device first, in one line (its details are `p2p doctor` with no user).
   const dev = new Checks();
@@ -884,7 +1176,24 @@ async function versionChecks(c: Checks, app: App, userId: string): Promise<Pick<
   return { devices, unavailable };
 }
 
-/** Human output: one line per check (✓ ✗ ?), with its fix indented below. */
+/** The heading of the data-flow section (pretty.ts styles it). */
+export const DATA_FLOW_HEADING = "Where your data goes";
+
+/** "Where your data goes", in plain words: one line per kind of data, then one per project's graph. */
+export function formatDataFlow(d: DataFlow): string[] {
+  const lines = [`${DATA_FLOW_HEADING} (${d.doc})`];
+  lines.push(`  messages, statuses, receipts: end-to-end encrypted; relays can't read their content, but see metadata, including ${d.wire.metadata.join(", ")} (all of it: ${d.wire.doc})`);
+  lines.push(
+    `  message history: ${d.history.recording ? "on this device only" : "not recording (history.enabled is false, or P2P_HISTORY=0); what was kept stays on this device only"}, encrypted at rest, but its key sits beside it in P2P_HOME; the event log keeps up to ${d.history.eventLogPlaintextDays} days of recent messages in the clear`,
+  );
+  lines.push(`  graph memory: ${d.graphMemory.detail}`);
+  for (const g of d.graphs) lines.push(`  graph of project ${g.name}${g.here ? " (here)" : ""}: ${g.line} (${g.plaintext})`);
+  if (d.graphsNotListed > 0) lines.push(`  ${d.graphsNotListed} more project${d.graphsNotListed === 1 ? "" : "s"} not listed: run \`p2p project show\` in each`);
+  if (!d.anyShared) lines.push(`  cloud graph: none; no ${d.graphsNotListed > 0 ? "listed " : ""}project writes to one (a shared team graph is planned: opt-in per circle, and its operator can read what it holds)`);
+  return lines;
+}
+
+/** Human output: one line per check (✓ ✗ ?), with its fix indented below, then where data goes. */
 export function formatDoctor(r: DoctorResult): string {
   const head = r.scope === "user" && r.user ? `p2p doctor: can you see ${r.user.address ?? r.user.input}?` : "p2p doctor: this device";
   const lines = [head, ""];
@@ -892,6 +1201,7 @@ export function formatDoctor(r: DoctorResult): string {
     lines.push(`${MARK[x.status]} ${x.title}: ${x.detail}`);
     if (x.fix) lines.push(`    ${x.status === "unknown" ? "to tell" : "fix"}: ${x.fix}`);
   }
+  if (r.dataFlow) lines.push("", ...formatDataFlow(r.dataFlow));
   lines.push("", `${r.summary.ok} ✓  ${r.summary.fail} ✗  ${r.summary.unknown} ?`);
   return lines.join("\n");
 }

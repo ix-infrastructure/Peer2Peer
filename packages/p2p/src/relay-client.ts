@@ -282,6 +282,14 @@ export interface SendTarget {
   relay: string;
   /** The recipient's cap naming this relay; without one only `contact` goes, with PoW. */
   cap?: string;
+  /**
+   * Other caps we hold for this relay (each a different cap id), next best first. When the relay
+   * refuses `cap` with `undeliverable` (also what a revoked cap gets), the first of them is tried
+   * once, so one dead cap doesn't lose a send a live one would carry (#127). A second refusal
+   * means the cause isn't the cap (an unknown mailbox, a full store, a recipient not admitted),
+   * and every retry spends the relay's send budgets again: no further cap is tried.
+   */
+  fallback?: readonly string[];
 }
 
 export interface SendResult {
@@ -690,7 +698,13 @@ export class RelayPool {
           }
           // From here the frame goes onto an open connection (request refuses a closed one first).
           written = conn.isOpen;
-          const r = await conn.request(frame);
+          let r = await conn.request(frame);
+          // A refused cap stored nothing: one other cap we hold for this relay may still work.
+          const next = t.fallback?.find((c) => c !== frame.cap);
+          if (r.t !== "sent" && relayCode(r.code ?? r.t) === "undeliverable" && next !== undefined) {
+            frame.cap = next;
+            r = await conn.request(frame);
+          }
           if (r.t === "sent") res.sent.push(t.relay);
           else res.errors.push({ relay: t.relay, code: relayCode(r.code ?? r.t), written: true });
         } catch (e) {

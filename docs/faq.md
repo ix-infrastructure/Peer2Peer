@@ -4,11 +4,14 @@
 Yes. Your identity is a key generated on your device. There's no sign-up, email or phone number. Relays authenticate devices by signature.
 
 **Can the relay read my messages?**
-No. Message text, status contents, circle names and rosters are end-to-end encrypted. A relay *can* see:
+No. Message text, status contents, circle names and rosters are end-to-end encrypted (one exception below). A relay *can* see:
 - who may reach whom;
 - who sends to whom;
 - each envelope's plaintext header: the kind (message, status, roster, circle, extension kinds such as `x:ix.note`, …), the target session id, and sequence and timestamp counters;
-- sizes, timing and IPs. See the [threat model](security/threat-model.md#what-each-party-can-see). Metadata privacy is [planned](roadmap.md#metadata-privacy).
+- sizes, timing and IPs;
+- on a members-only relay that admits a circle's members (`RELAY_ALLOW_CIRCLE`), that circle's signed chain: its name, owner, admins and members.
+
+See the [threat model](security/threat-model.md#what-each-party-can-see). Metadata privacy is [planned](roadmap.md#metadata-privacy).
 
 **Is there a public relay I can just use?**
 No, and none is planned for launch. Peer2Peer is "bring your own relay": your group runs one, or uses one a friend runs. A relay is one Docker container (or one Node process and one SQLite file), small enough for a Raspberry Pi. See [run a relay](run-a-relay.md).
@@ -38,10 +41,10 @@ Check the fingerprint (`ben@ayrn-mrvm-…`) over a channel you trust, set a petn
 If it was an ordinary device: `p2p devices revoke <did>` from another device. If it held your identity key: `p2p identity rotate --exclude <did>` (or `/peers rotate`) on a key holder you still have, or `p2p backup restore` with your phrase on a new device and then rotate.
 
 **Where are my keys?**
-In `~/.p2p` (or `P2P_HOME`): 0700 directories and 0600 files. There's no OS keychain backend yet; it's [planned](roadmap.md#launch).
+In `~/.p2p` (or `P2P_HOME`), the default store is `cli/keys.json`: 0700 directories and 0600 files. `p2p keys backend keychain`, in your own terminal, moves device keys and the identity key on key-holding devices into the OS keychain (macOS Keychain, Windows Credential Manager, libsecret on Linux), and `p2p keys backend file` moves them back; `p2p keys backend` and `p2p doctor` say where they are. An agent sandbox that denies `~/.p2p` doesn't cover the keychain, and anything running as you, a sandboxed agent included, can read or delete the item: save your backup phrase first. See the [OS keychain guide](keychain.md) for the steps and trade-offs, or the [threat model](security/threat-model.md#keys-in-the-os-keychain) for details.
 
-**What's the difference between Peer2Peer, Ix and Kartr?**
-Peer2Peer is the free, open network. Ix is an open-source code-graph tool with an optional extension for richer sharing. Kartr is a planned paid add-on for organisations. Paid features never gate the network. See [architecture.md](architecture.md).
+**What's the difference between Peer2Peer and Ix?**
+Peer2Peer is the free, open network. Ix is an open-source code-graph tool with an optional, recommended extension for richer sharing and graph memory. You install Ix yourself; Peer2Peer never installs it. Paid features never gate the network. See [architecture.md](architecture.md).
 
 **Does it work on Windows?**
 The CLI does (Windows 10/11, Node 22). See [the Windows notes](../packages/p2p/README.md#windows). The Codex bridge fails closed on releasing held messages there.

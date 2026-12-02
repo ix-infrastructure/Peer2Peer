@@ -15,6 +15,8 @@ After `npm install -g @peer2peer/relay` the same server runs as `p2p-relay`; `p2
 
 **Members-only.** By default the relay is open to any valid device. Set `RELAY_ALLOW` (userIds), `RELAY_ALLOW_FILE` and/or `RELAY_ALLOW_CIRCLE` (a circle whose members the relay admits, verifying the owner-signed chain itself) and only those members can authenticate; strangers are refused at auth (`not-member`, close 4001), removals disconnect at once (`SIGHUP` or an edit of the allow file), `RELAY_DENY` shuts out anyone at once, and a member's `p2p invite` code admits the teammate who redeems it. An open circle never admits anyone (the relay fails closed to the allowlist). See [Members-only relays](https://github.com/ix-infrastructure/Peer2Peer/blob/main/docs/run-a-relay.md#members-only-relays).
 
+**Capacity.** How much one relay handles (connections, envelopes per second and delivery latency, storage, behaviour under abuse and in a 512 MB container) is measured in [docs/relay-capacity.md](https://github.com/ix-infrastructure/Peer2Peer/blob/main/docs/relay-capacity.md); `node bench/load.mjs` in a checkout reproduces it on your machine.
+
 The package also exports the `Relay` class and its stores for embedding a relay in tests or another Node process.
 
 Licensed under Apache-2.0.

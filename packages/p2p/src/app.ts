@@ -10,7 +10,8 @@
 // §5.8), finding caps, resolving addresses and petnames, and syncing state to
 // the user's other devices.
 
-import { personTokenOk } from "./projects.js";
+import { identityHere, personTokenMatchesKeys, personTokenOk } from "./projects.js";
+import { finishPendingMove } from "./keystore.js";
 import { confirmOnTty } from "./tty-confirm.js";
 import { hostname, userInfo } from "node:os";
 import {
@@ -32,6 +33,13 @@ import {
   mergePrevTip,
   scheduledWriter,
   refreshIdentity as coreRefreshIdentity,
+  heldBackByOf,
+  heldBackForOf,
+  heldBackHeadOf,
+  type HeldBackHead,
+  unconnectedRelaysOf,
+  unconnectedVersionsOf,
+  type UnconnectedVersion,
   type IdentityFetcher,
   IdentityChain,
   identityKeyFromSeed,
@@ -40,6 +48,7 @@ import {
   nowSec,
   P2PError,
   peekIdentityDoc,
+  pendingHeadSenders,
   canonicalRelayUrl,
   sealEnvelopeV3,
   storeCertResolver,
@@ -52,6 +61,7 @@ import {
   type EnvelopeKindV3,
   type IdentityKey,
   type IdentityView,
+  type RefreshedView,
   type RotationStatement,
   type SignerContext,
   type StoredCapV3,
@@ -73,7 +83,7 @@ import {
   type Tunables,
 } from "./config.js";
 import { CliError } from "./errors.js";
-import { fetchChain, fetchTips, handlerPool, RelayPool, type EnvelopeHandler, type RelayConnection } from "./relay-client.js";
+import { fetchChain, fetchTips, handlerPool, RelayPool, type EnvelopeHandler, type RelayConnection, type SendTarget } from "./relay-client.js";
 import type { LookupFunction } from "node:net";
 import { isOwnRelay, privateGuardLookup } from "./shortcode.js";
 import type { SelectSpec } from "./prompt/picker.js";
@@ -96,6 +106,16 @@ const ADMIT_KEEP_MS = 8 * 86_400_000;
 /** One `circle-put` frame: at most this many versions and about this many bytes (relay frames are 96 KiB). */
 const CIRCLE_PUSH_MAX_VERSIONS = 64;
 const CIRCLE_PUSH_MAX_BYTES = 80 * 1024;
+/**
+ * #67: relays a strict refresh of our own identity may leave out when it can't confirm the head over all of
+ * them (App.ownStrictFallback): the ones an edit removes, and (rotation) the ones that sent versions it
+ * couldn't connect.
+ */
+export interface SetAside {
+  relays?: readonly string[];
+  unconnected?: boolean;
+}
+
 export interface Io {
   /** Human output (stdout). */
   out(s: string): void;
@@ -156,9 +176,25 @@ export interface Delivery {
 
 const CAP_PRIORITY = (c: { kinds: string[] }) => (c.kinds[0] === "*" ? 0 : 1);
 
+/** At most this many other caps ride along with a send target (relay-client.ts SendTarget.fallback). */
+export const MAX_FALLBACK_CAPS = 3;
+
+/** Send targets as stored and reported (the outbox, `unsent`): each relay's best cap, without the fallbacks. */
+const firstCaps = (targets: readonly SendTarget[]): { relay: string; cap?: string }[] => targets.map((t) => ({ relay: t.relay, ...(t.cap !== undefined ? { cap: t.cap } : {}) }));
+
 export class App {
   /** The person's front end vouched for this command (P2P_PERSON_TOKEN, checked once and removed: projects.ts). */
   front = false;
+  /**
+   * The token `front` rests on, kept in memory (never in the environment), so the keys this command
+   * loads are checked against it (load): a home whose files change after the start never lends the
+   * token to other keys. Undefined for an embedder that vouches without one.
+   */
+  frontToken?: string;
+  /** The home held no identity when the token was checked (a front end's first run). */
+  frontFresh = false;
+  /** This command made, restored or swapped in the identity it holds (init, link join, restore, a rotation's swap). */
+  identityMadeHere = false;
   /** The person's "yes" on their controlling terminal (tty-confirm.ts); cli.ts may stand another in (tests). */
   confirmTty: (question: string) => Promise<boolean> = confirmOnTty;
   readonly env: Env;
@@ -214,6 +250,10 @@ export class App {
     // An embedder holding the person token is a front end (the CLI's main() checks and removes it first,
     // then sets this from its own check).
     this.front = personTokenOk(this.env, this.home);
+    if (this.front) {
+      this.frontToken = this.env.P2P_PERSON_TOKEN?.trim();
+      this.frontFresh = !identityHere(this.home);
+    }
     // Progress and P2P_DEBUG lines go to stderr (never secrets: see progress.ts).
     this.progress = { ...makeProgress(opts.env, (m) => opts.io.err(`p2p: ${m}`)), signal: this.abort.signal };
     this.readOnly = opts.readOnly === true;
@@ -236,8 +276,28 @@ export class App {
       if (require) throw new CliError("no_identity", "no identity here yet: run `p2p init` (or `p2p link join` / `p2p backup restore`)");
       return false;
     }
+    this.checkFrontKeys(keys);
     this.setKeys(keys, self);
+    // A home that chose the OS keychain whose keys are still in keys.json (an interrupted move, or a
+    // rotation that swapped in a new identity's files): moved now (keystore.ts). Never on a read-only run.
+    if (!this.readOnly) {
+      const w = await finishPendingMove(this.state.keyStore);
+      if (w) this.warn(w);
+    }
     return true;
+  }
+
+  /**
+   * The person token this command was given must be the one these keys derive (projects.ts
+   * personTokenMatchesKeys), unless this command made the identity itself. A home that had no
+   * identity when the token was checked, and has one now that this command didn't make, never
+   * keeps it. Otherwise the command stops: the home changed under it.
+   */
+  private checkFrontKeys(keys: KeysDoc): void {
+    if (!this.front || this.frontToken === undefined || this.identityMadeHere) return;
+    if (!this.frontFresh && personTokenMatchesKeys(this.home, keys.spk, this.frontToken)) return;
+    this.front = false;
+    throw new CliError("refused", `the person token doesn't belong to the identity ${this.home} holds now (its files changed while the command ran): it stopped here. Run it again`);
   }
 
   setKeys(keys: KeysDoc, self: SelfDoc): void {
@@ -509,28 +569,45 @@ export class App {
   // -------------------------------------------------------------------------
   // Identity documents (§2.5, §5.6)
 
+  /**
+   * Our own identity's view. Pending heads (core #35) never narrow it: they are for trusting others'
+   * devices, and a version only the identity key signed must not stop this device from editing or
+   * rotating the identity (#65 review M1).
+   */
   ownView(): Promise<IdentityView> {
-    return getIdentityView(this.store, this.userId).then((v) => {
+    return getIdentityView(this.store, this.userId, { ignorePending: true }).then((v) => {
       if (!v) throw new CliError("no_identity", "this device holds no identity document for its user");
       return v;
     });
   }
 
+  /** The stored view of `userId`; our own identity's never narrowed by pending heads (#65 re-review N1, see ownView). */
   async view(userId: string): Promise<IdentityView | undefined> {
-    return getIdentityView(this.store, userId);
+    return getIdentityView(this.store, userId, userId === this.keys?.userId ? { ignorePending: true } : {});
   }
 
   /**
    * Network I/O for core's refreshIdentity (§5.6), per relay so core can cap
    * each relay's answer on its own: `tips` and the `chain` walk
    * (`/v3/identity/<id>/chain?to=&n=`) on every listed relay (at most 5).
+   *
+   * #78: a relay that couldn't be reached (an error or a timeout) is left out of the answer, and when none
+   * of the relays asked answered the call fails, so core counts it as a relay that didn't answer (core asks
+   * one relay per call), never as one that answered "nothing": its silence doesn't make up a majority that
+   * clears pending heads or counts as fresh, and a relay is never named as forging over a gap the silent
+   * one wasn't really asked about.
    */
   fetcher(): IdentityFetcher {
     const t = this.tun.connectTimeoutMs;
     const perRelay = async (relays: readonly string[], get: (r: string) => Promise<string[]>): Promise<Record<string, string[]>> => {
       const list = [...new Set(relays)].slice(0, 5);
-      const answers = await Promise.all(list.map((r) => get(r).catch(() => [] as string[])));
-      return Object.fromEntries(list.map((r, i) => [r, answers[i]]));
+      const answers = await Promise.allSettled(list.map((r) => get(r)));
+      const ok = list.flatMap((r, i) => {
+        const a = answers[i];
+        return a.status === "fulfilled" ? [[r, a.value] as const] : [];
+      });
+      if (list.length > 0 && ok.length === 0) throw (answers[0] as PromiseRejectedResult).reason;
+      return Object.fromEntries(ok);
     };
     return {
       tips: (userId, relays) => perRelay(relays, (r) => fetchTips(this.transport(r), userId, t, this.progress, this.guardedLookup(r))),
@@ -543,8 +620,15 @@ export class App {
    * gap filling, automatic jumps only over unanchored history). This is the
    * only way an identity enters the store: bundled documents never do.
    * Failures leave the held view (or none) and are reported as a warning.
+   *
+   * `setAside` (#67, strict refreshes of our own identity only): relays to leave out when the refresh over
+   * all of them can't confirm the head. See ownStrictFallback.
    */
-  async refreshIdentity(userId: string, relays: readonly string[], opts: { force?: boolean; quiet?: boolean; strict?: boolean } = {}): Promise<IdentityView | undefined> {
+  async refreshIdentity(
+    userId: string,
+    relays: readonly string[],
+    opts: { force?: boolean; quiet?: boolean; strict?: boolean; setAside?: SetAside } = {},
+  ): Promise<IdentityView | undefined> {
     const fetched = (await this.state.get("fetched"))?.[userId];
     const fresh = fetched !== undefined && Date.now() - fetched < this.tun.docRefreshSec * 1000;
     if (fresh && !opts.force && !opts.strict) return this.view(userId);
@@ -554,30 +638,232 @@ export class App {
       if (opts.strict) throw new CliError("refresh_failed", `no relays to refresh ${userId} from`);
       return held;
     }
+    const own = userId === this.keys?.userId;
+    const refreshFrom = (rs: readonly string[]) =>
+      step(this.progress, `refreshing ${userId}'s identity document from ${rs.join(", ")}`, () => coreRefreshIdentity(this.store, userId, this.fetcher(), { relays: rs, own }));
+    let v: RefreshedView;
+    /** #78: the relays core named as serving versions that don't connect (a forged chain's). */
+    let named: readonly string[] = [];
     try {
-      const v = await step(this.progress, `refreshing ${userId}'s identity document from ${list.join(", ")}`, () => coreRefreshIdentity(this.store, userId, this.fetcher(), { relays: list }));
-      if (v.incomplete) {
-        if (opts.strict) throw new CliError("refresh_failed", "refreshing the identity document was cut short; try again");
+      v = await refreshFrom(list);
+    } catch (e) {
+      if (!(e instanceof P2PError)) throw e;
+      // Strict callers (publishing our own next version) must not build on a head they couldn't confirm.
+      if (opts.strict) {
+        // #79: relays core held the refresh back for count like the ones it names (see the incomplete case below).
+        const heldBy = own ? heldBackByOf(e) : [];
+        const unconnected = [...new Set([...unconnectedRelaysOf(e), ...(own ? await this.ownHeldBack(heldBy, heldBackForOf(e), heldBackHeadOf(e)) : [])])];
+        const versions = unconnectedVersionsOf(e);
+        const fb = e.reason === "chain-broken" ? await this.ownStrictFallback(userId, list, unconnected, versions, opts.setAside, refreshFrom) : undefined;
+        if (!fb) throw new CliError("refresh_failed", `couldn't confirm the current identity document on the relays (${e.reason}): not publishing on a possibly stale head${this.unconnectedHint(unconnected, versions, userId, heldBy)}`);
+        v = fb;
+        named = unconnected;
+      } else {
+        if (e.reason === "chain-broken" && held && !opts.quiet) {
+          this.warn(`${await this.addressOf(userId)}'s newest identity document doesn't connect to the history held here (§2.5 history gap); keeping the held one`);
+        }
+        return held;
+      }
+    }
+    if (v.incomplete) {
+      if (!opts.strict) {
         // Cut short by core's work bound: the head may be stale. Not refreshed; don't act on it as fresh.
         if (!opts.quiet) this.warn(`refreshing ${await this.addressOf(userId)}'s identity document was cut short; using what was held before (try again)`);
         return held;
       }
-      // Recorded moments ago by another p2p process of this home (a watch and a command refresh
-      // the same people in a burst): no write. Only ever leaves the time a little older, so the
-      // next refresh comes no later.
-      const now = Date.now();
-      const last = (await this.state.get("fetched"))?.[userId];
-      if (last === undefined || last < now - FETCHED_SLACK_MS) await this.state.update("fetched", (cur = {}) => ({ next: { ...cur, [userId]: Math.max(cur[userId] ?? 0, now) }, result: undefined }));
-      return v;
-    } catch (e) {
-      if (!(e instanceof P2PError)) throw e;
-      // Strict callers (publishing our own next version) must not build on a head they couldn't confirm.
-      if (opts.strict) throw new CliError("refresh_failed", `couldn't confirm the current identity document on the relays (${e.reason}): not publishing on a possibly stale head`);
-      if (e.reason === "chain-broken" && held && !opts.quiet) {
-        this.warn(`${await this.addressOf(userId)}'s newest identity document doesn't connect to the history held here (§2.5 history gap); keeping the held one`);
-      }
-      return held;
+      // #79: relays core held the refresh back for (they sent a version of our identity that doesn't connect to
+      // a current one we hold and lists more than it) count like the relays it names as serving versions that
+      // don't connect: a rotation sets them aside, any other edit refuses and names them. Only when what they left
+      // out is a version our own devices published (ownHeldBack).
+      const heldBy = own ? (v.heldBackBy ?? []) : [];
+      const unconnected = [...new Set([...(v.unconnectedRelays ?? []), ...(own ? await this.ownHeldBack(heldBy, v.heldBackFor ?? [], v.heldBackHead) : [])])];
+      const fb = await this.ownStrictFallback(userId, list, unconnected, v.unconnectedVersions ?? [], opts.setAside, refreshFrom);
+      if (!fb) throw new CliError("refresh_failed", `refreshing the identity document was cut short; try again${this.unconnectedHint(unconnected, v.unconnectedVersions ?? [], userId, heldBy)}`);
+      named = unconnected;
+      v = fb;
     }
+    if (opts.strict && own) await this.ownPendingGuard(userId, list, v, named, opts.setAside);
+    // Recorded moments ago by another p2p process of this home (a watch and a command refresh
+    // the same people in a burst): no write. Only ever leaves the time a little older, so the
+    // next refresh comes no later.
+    const now = Date.now();
+    const last = (await this.state.get("fetched"))?.[userId];
+    if (last === undefined || last < now - FETCHED_SLACK_MS) await this.state.update("fetched", (cur = {}) => ({ next: { ...cur, [userId]: Math.max(cur[userId] ?? 0, now) }, result: undefined }));
+    return v;
+  }
+
+  /**
+   * #79, #92 follow-up: the relays core held a refresh of our own identity back for (`by`, they sent a head that
+   * would leave out the versions `left`), counted like the relays core names as serving versions that don't connect
+   * (a rotation sets them aside, the hint names them) only when one of `left` is our own current tip: a tip of our
+   * stored chain (never an old version a relay replays: that is an ancestor of what we hold, or not held at all)
+   * that our devices published (the publish log) and that the head held back for (`head`) revoked no device of (#99),
+   * or, when the head held back for (`head`) leaves this device out as a key holder (a thief's head against the owner's devices, #79), that a device a version in the publish log lists
+   * published (another owner device whose versions haven't reached this device's log yet, the provenance rule of
+   * ownBranchTip in rotation.ts). That provenance alone never counts against a head that still lists this device: the
+   * devices a logged version lists include ones the owner revoked since, and a version such a device signed, held
+   * here, must not get the relays serving the owner's revocation set aside. Otherwise none: a relay replaying an old
+   * version (history pruned past what the relays keep) can't get an honest relay set aside, and a relay that really
+   * holds the owner up can still be removed (`p2p relays remove`).
+   */
+  private async ownHeldBack(by: readonly string[], left: readonly string[], head: HeldBackHead | undefined): Promise<string[]> {
+    if (by.length === 0 || left.length === 0 || !this.keys) return [];
+    const stored = await this.store.getIdentity(this.keys.userId);
+    if (!stored || stored.versions.length === 0) return [];
+    const chain = IdentityChain.fromStored({ ...stored, pendingHeads: [], leftOut: [] });
+    const tips = new Set(chain.tips().map((t) => t.hash));
+    const published = new Set((await this.store.getPublishLog()).published);
+    // Unknown (an older core): as if it listed this device, so provenance alone never counts.
+    const headLeavesMeOut = head !== undefined && !head.keyholders.includes(this.did);
+    const trusted = headLeavesMeOut ? new Set([this.did, ...[...published].flatMap((h) => chain.get(h)?.devices ?? [])]) : new Set<string>();
+    // #99: our own published tip V counts against a head that still lists this device only when that head lists
+    // every device V lists. A head that dropped one may be the owner's revocation, reached from another device while
+    // this one was offline longer than the relays keep the history between them: a relay still serving V must not get
+    // the relays serving that revocation set aside (the rotation would plan from V's stale device list). That case
+    // can't be told apart from a thief's head that keeps this device and drops another device V lists: whoever holds
+    // the key chooses what its head lists, so it can make this rule refuse. Refusing is the fail-closed choice (no
+    // relay is set aside on evidence the head's signer picks); the error then names the relays the refresh was held
+    // back for and says how to remove one (unconnectedHint's `heldBy`). An unknown head (an older core) revoked
+    // something, for all we know.
+    const revokedNone = (v: { devices: readonly string[] }) => head?.devices !== undefined && v.devices.every((d) => head.devices!.includes(d));
+    const own = left.some((h) => {
+      const v = tips.has(h) ? chain.get(h) : undefined;
+      return v !== undefined && ((published.has(h) && (headLeavesMeOut || revokedNone(v))) || trusted.has(v.by));
+    });
+    return own ? [...by] : [];
+  }
+
+  /**
+   * For a strict refresh of our own identity that failed: what to do. The key-compromise wording only for relays
+   * core named (#67 review F1): each sent a version whose missing parent every relay was asked for and none had,
+   * so nothing a device of ours published would be there. Otherwise only which relays sent the newer versions.
+   * #99 review: `heldBy`, the relays core held the refresh back for, are named too when they weren't counted
+   * (ownHeldBack refused, as when their head drops a device this device's current version lists), with what to do:
+   * nothing else names them.
+   */
+  private unconnectedHint(unconnected: readonly string[], versions: readonly UnconnectedVersion[], userId: string, heldBy: readonly string[] = []): string {
+    if (userId !== this.keys?.userId) return "";
+    const held = [...new Set(heldBy)].filter((r) => !unconnected.includes(r));
+    const heldHint = held.length === 0 ? "" : this.heldBackHint(held);
+    if (unconnected.length > 0) {
+      const one = unconnected.length === 1;
+      return `${heldHint}. ${unconnected.join(", ")} ${one ? "serves" : "serve"} versions of your identity, signed with your identity key, that don't connect to your history and that no relay holds the history of: if no device of yours published them, someone else holds your identity key. Remove ${one ? "that relay" : "those relays"} (\`p2p relays remove <url>\`) or rotate your identity (\`p2p identity rotate\`)`;
+    }
+    const from = [...new Set(versions.flatMap((x) => x.relays))].filter((r) => !held.includes(r));
+    if (from.length === 0) return heldHint;
+    return `${heldHint}. Newer versions of your identity from ${from.join(", ")} don't connect to the history this device holds yet; if one of those relays keeps serving versions no device of yours published, remove it (\`p2p relays remove <url>\`)`;
+  }
+
+  /** #99 review: the relays a refresh of our own identity was held back for, not set aside (ownHeldBack refused). */
+  private heldBackHint(held: readonly string[]): string {
+    const one = held.length === 1;
+    return (
+      `. ${held.join(", ")} ${one ? "serves" : "serve"} a newer version of your identity, signed with your identity key, that leaves out this device's current version and doesn't connect to it. ` +
+      `This device can't tell whether that is a change you made on another device (such as revoking a device there) or someone else holding your identity key, so ${one ? "that relay isn't" : "those relays aren't"} set aside automatically. ` +
+      `If no device of yours made that change, remove ${one ? "it" : "them"} (\`p2p relays remove <url>\`: that goes ahead on what your other relays confirm), then rotate your identity (\`p2p identity rotate\`)`
+    );
+  }
+
+  /**
+   * #67: a strict refresh of our OWN identity couldn't confirm the head over every listed relay. Before an
+   * identity edit that removes relays (`setAside.relays`: the ones it removes), or a rotation step
+   * (`setAside.unconnected`: the relays that sent versions the refresh couldn't connect), it is retried over
+   * the other listed relays, and the caller goes ahead only if that refresh is complete.
+   *
+   * Why this is safe:
+   *  - The strict refresh is there so we don't fork our own chain by building on a stale head (review H2):
+   *    a newer version another of our key holders published went to every relay the document lists. The
+   *    relays kept must still give a complete refresh, so a newer version any of them serves is still found,
+   *    connected and built on (or, far behind, the refresh is incomplete and the edit refused: trying again
+   *    goes on where the walk stopped). Leaving a relay out is what the strict refresh already allows when
+   *    that relay doesn't answer.
+   *  - Which relays are left out is the user's choice (the ones the edit removes) or each relay's own
+   *    evidence (it sent identity-key-signed versions that don't connect): one relay can't get another left
+   *    out. Any other edit still refuses while such a relay is listed, and names it (fork and compromise
+   *    detection stay: the user is told someone else may hold the key).
+   *  - What is published is still head.ver + 1 on the head the kept relays confirmed: a relay left out can't
+   *    make it lower, or make it fork from anything but what those relays serve.
+   *  - Nothing is left out when no relay would be left; the kept relays' refresh must reach one of them.
+   *  - #67 review F1: core names a relay only for versions on a dead gap (asked of every relay, held by
+   *    none), never one whose genuine gap the walk merely didn't reach. And the confirmed head must not be
+   *    below any version the full refresh left unconnected, unless every relay that sent that version is set
+   *    aside: a lagging kept relay can't "confirm" a stale head while another relay serves a newer version.
+   *    (A newer version an earlier refresh stored as a pending head, from a relay silent now: ownPendingGuard.)
+   * Returns the view, or undefined when this doesn't apply (the caller then refuses as before).
+   */
+  private async ownStrictFallback(
+    userId: string,
+    list: readonly string[],
+    unconnected: readonly string[],
+    versions: readonly UnconnectedVersion[],
+    setAside: SetAside | undefined,
+    refreshFrom: (rs: readonly string[]) => Promise<RefreshedView>,
+  ): Promise<RefreshedView | undefined> {
+    if (!setAside || userId !== this.keys?.userId) return undefined;
+    const aside = new Set([...(setAside.relays ?? []), ...(setAside.unconnected ? unconnected : [])].filter((r) => list.includes(r)));
+    const rest = list.filter((r) => !aside.has(r));
+    if (aside.size === 0 || rest.length === 0) return undefined;
+    let v: RefreshedView;
+    try {
+      v = await refreshFrom(rest);
+    } catch (e) {
+      if (e instanceof P2PError) return undefined;
+      throw e;
+    }
+    if (v.incomplete) return undefined;
+    if (versions.some((x) => x.ver > v.head.ver && (x.relays.length === 0 || x.relays.some((r) => !aside.has(r))))) return undefined;
+    // §2.5 compromise detection: say so, whatever the user goes on to do (only for relays core named, F1).
+    const forged = unconnected.filter((r) => aside.has(r));
+    if (forged.length > 0) {
+      const one = forged.length === 1;
+      this.warn(
+        `${forged.join(", ")} ${one ? "serves" : "serve"} versions of your identity, signed with your identity key, that don't connect to the history your other relays confirm (left out of this check). If no device of yours published them, someone else holds your identity key: rotate your identity (\`p2p identity rotate\`)`,
+      );
+    }
+    return v;
+  }
+
+  /**
+   * #78: a strict refresh of our own identity skips relays that don't answer, so a lagging relay could
+   * "confirm" a stale head while the up-to-date one times out. This device may already hold the newer
+   * version, as a pending head an earlier, incomplete refresh recorded with the relays that sent it. Refuses
+   * when a pending head above the confirmed head was sent by a relay that:
+   *  - is still listed and isn't set aside by this edit (`setAside.relays`: the relays it removes), so
+   *    `p2p relays remove` always gets past a relay that holds the owner up. A pending head another relay
+   *    sent too still holds the edit up while that one is silent (#78 re-review: removing a relay that
+   *    replayed an honest relay's version, and now withholds it, mustn't fork against it); silent relays
+   *    that hold each other up are removed together (`relays remove` takes several);
+   *  - wasn't named as serving versions that don't connect (a forged chain's, core's unconnectedRelays);
+   *  - didn't answer this refresh: a relay that answered gave its current tips, so what it still serves is
+   *    already in this refresh (connected, or the refresh failed or was cut short), and what it no longer
+   *    serves doesn't hold the owner up.
+   * So one relay can hold an edit up only while it stays silent, and only with a version signed with the
+   * identity key above the head the other relays confirm (a genuine newer version, which building below would
+   * fork, or a thief's); removing that relay always goes ahead. A pending head stored without its senders
+   * (older builds), expired, or not a valid version of this identity never holds an edit up.
+   */
+  private async ownPendingGuard(userId: string, list: readonly string[], v: RefreshedView, named: readonly string[], setAside: SetAside | undefined): Promise<void> {
+    const stored = await this.store.getIdentity(userId);
+    if (!stored) return;
+    const heard = new Set(v.answeredRelays);
+    const skip = new Set([...(setAside?.relays ?? []), ...named]);
+    const silent = new Set<string>();
+    let newest = 0;
+    for (const p of pendingHeadSenders(stored)) {
+      if (p.ver <= v.head.ver) continue;
+      const by = p.relays.filter((r) => list.includes(r) && !skip.has(r) && !heard.has(r));
+      if (by.length === 0) continue;
+      for (const r of by) silent.add(r);
+      newest = Math.max(newest, p.ver);
+    }
+    if (silent.size === 0) return;
+    const rs = [...silent];
+    const one = rs.length === 1;
+    throw new CliError(
+      "refresh_failed",
+      `${rs.join(", ")} didn't answer, and ${one ? "it" : "they"} earlier sent a newer version of your identity (ver ${newest}) than the relays that answered confirm (ver ${v.head.ver}): not publishing on a possibly stale head. Try again when ${one ? "it answers" : "they answer"}; if ${one ? "that relay is" : "those relays are"} gone for good, or no device of yours published that version, remove ${one ? "it" : "them"} (\`p2p relays remove ${one ? "<url>" : "<url> <url>"}\`)`,
+      { heldBy: rs, pendingVer: newest, confirmedVer: v.head.ver },
+    );
   }
 
   /** Relays a (bundled, unverified) identity document lists: only a hint for where to refresh from. */
@@ -627,6 +913,7 @@ export class App {
   /** Signer resolution for core verifiers, finding unknown identities on the relays (once per process). */
   signerCtx(hint: readonly string[] = []): SignerContext {
     return storeSignerContext(this.store, {
+      own: this.keys?.userId,
       resolveIdentity: (u) => this.discover(u, hint),
     });
   }
@@ -754,12 +1041,17 @@ export class App {
       restoring?: boolean;
       /** §2.8 step 6: the old identity's final version: no devices, no key holders, carrying the statement (P3). */
       rotation?: RotationStatement;
+      /** #67: relays this edit removes (see ownStrictFallback). */
+      removing?: readonly string[];
     } = {},
   ): Promise<{ doc: string; ver: number; ok: string[]; failed: { relay: string; code: string }[]; merged: number }> {
     const ik = this.requireKeyholder("Publishing the identity document");
     // §2.5: build on the newest head the relays hold, or not at all (review H2: a stale key holder
     // republishing blind could fork the identity).
-    await this.refreshIdentity(this.userId, this.relays, { force: true, strict: true });
+    // #67: an edit that removes relays, or the rotation's final version, may leave out a listed relay
+    // serving versions that don't connect (a thief's, signed with the identity key): see ownStrictFallback.
+    const setAside: SetAside | undefined = opts.rotation ? { unconnected: true } : opts.removing?.length ? { relays: opts.removing } : undefined;
+    await this.refreshIdentity(this.userId, this.relays, { force: true, strict: true, ...(setAside ? { setAside } : {}) });
     let view = await this.ownView();
     // What the tips list before any merge: a merge keeps only the intersection (§2.5), so devices
     // only one branch listed are re-added below unless they were revoked (review N-H1).
@@ -804,12 +1096,18 @@ export class App {
     const stored = await this.store.getIdentity(this.userId);
     // Only devices a merge dropped come back: never one revoked along the head's ancestry, nor one
     // core denies after a history jump.
-    const plan = stored && merges.length > 0 ? planReadd(IdentityChain.fromStored(stored), preTips, unionDevices, view.devices, head.hash, stored.denied ?? []) : { readd: [], skipped: [] };
+    const plan = stored && merges.length > 0 ? planReadd(IdentityChain.fromStored({ ...stored, pendingHeads: [], leftOut: [] }), preTips, unionDevices, view.devices, head.hash, stored.denied ?? []) : { readd: [], skipped: [] };
     for (const d of plan.skipped) this.warn(`device ${d} was dropped by the merge of your identity document's branches; link it again (this device's copy of the history can't prove it wasn't revoked)`);
     const readd = plan.readd;
     const devices = [...view.devices, ...readd].slice(0, MAX_DEVICES);
     const keyholders = [...view.keyholders, ...unionKeyholders.filter((d) => readd.includes(d) && devices.includes(d))];
     if (!opts.restoring && (!devices.includes(this.did) || !keyholders.includes(this.did))) {
+      // #75: the merges above were never published; kept, they'd leave this device unlisted in its own
+      // view (a fork made by a version that leaves it out), and rotation, the remedy, couldn't find its branch.
+      if (merges.length > 0) {
+        const drop = new Set(merges.map((m) => peekIdentityDoc(m).hash));
+        await this.store.updateIdentity(this.userId, (cur) => (cur ? { next: { ...cur, versions: cur.versions.filter((v) => !drop.has(peekIdentityDoc(v).hash)) }, result: undefined } : { result: undefined }));
+      }
       throw new CliError("device_revoked", "this device is no longer a listed key holder of your identity: it can't publish (only identity rotation, §2.8, replaces a lost key holder's key; run it from a listed key holder)");
     }
     const p: CreateIdentityDocParams = {
@@ -977,6 +1275,15 @@ export class App {
 
   /** Caps we hold that let us reach `to` with `kind`, by relay (best first). */
   async capsFor(to: string, kind: string, extra: readonly string[] = []): Promise<Map<string, string>> {
+    return new Map([...(await this.capChoicesFor(to, kind, extra))].map(([r, caps]) => [r, caps[0]]));
+  }
+
+  /**
+   * Every cap we hold that lets us reach `to` with `kind`, by relay, best first. The best one can be
+   * dead at the relay while a later one works: a friend cap revoked by a block (an unblock issues no
+   * new one) next to a co-member's join cap, and the order between them is only their expiry (#127).
+   */
+  async capChoicesFor(to: string, kind: string, extra: readonly string[] = []): Promise<Map<string, string[]>> {
     const now = nowSec();
     const cands: { jws: string; relays: string[]; kinds: string[]; exp: number }[] = [];
     if (to === this.userId) {
@@ -1001,9 +1308,19 @@ export class App {
       if (p && p.iss === to && (p.sub === "*" || p.sub === this.userId)) cands.push({ jws: j, relays: p.relays, kinds: p.kinds, exp: p.exp });
     }
     const usable = cands.filter((c) => c.exp > now + 60 && capAllowsKind(c.kinds, kind)).sort((a, b) => CAP_PRIORITY(a) - CAP_PRIORITY(b) || b.exp - a.exp);
-    const out = new Map<string, string>();
-    for (const c of usable) for (const r of c.relays) if (!out.has(r)) out.set(r, c.jws);
-    return out;
+    // One entry per cap id: the same cap held twice (say, as held and as a join cap) is no fallback.
+    const out = new Map<string, { jws: string[]; ids: Set<string> }>();
+    for (const c of usable) {
+      const id = capPeek(c.jws)?.capid ?? c.jws;
+      for (const r of c.relays) {
+        const e = out.get(r) ?? { jws: [], ids: new Set<string>() };
+        if (e.ids.has(id)) continue;
+        e.ids.add(id);
+        e.jws.push(c.jws);
+        out.set(r, e);
+      }
+    }
+    return new Map([...out].map(([r, e]) => [r, e.jws]));
   }
 
   /** Records a cap this device issued, so it can be revoked later (§5.3). */
@@ -1036,17 +1353,59 @@ export class App {
     kind: EnvelopeKindV3,
     session: { own: string; sid: string },
     plaintext: object,
-    opts: { refresh?: boolean; extraCaps?: readonly string[]; hint?: readonly string[]; onlyDevices?: readonly string[] } = {},
+    opts: {
+      refresh?: boolean;
+      extraCaps?: readonly string[];
+      hint?: readonly string[];
+      onlyDevices?: readonly string[];
+      /** Called with each copy's device and seq once they are known, before any copy goes out. */
+      beforeSend?: (copies: { did: string; seq: number }[]) => Promise<void>;
+    } = {},
   ): Promise<Delivery> {
     const pool = this.pool ?? (await this.connect());
+    const { targets, outgoing, errors, sealed } = await this.sealCopies(to, kind, session, plaintext, opts);
+    const sentVia = new Set<string>();
+    const results = await Promise.all(outgoing.map(({ d, env }) => pool.sendEnvelope(env, to, d, kind, targets)));
+    const unsent: NonNullable<Delivery["unsent"]> = [];
+    for (const [i, res] of results.entries()) {
+      for (const r of res.sent) sentVia.add(r);
+      for (const e of res.errors) errors.push({ did: outgoing[i].d, relay: e.relay, code: e.code, ...(e.written ? { written: true } : {}) });
+      if (res.sent.length === 0) unsent.push({ did: outgoing[i].d, env: outgoing[i].env, targets: firstCaps(targets), codes: res.errors.map((e) => e.code) });
+    }
+    return { userId: to, devices: sealed, relays: [...sentVia], ...(errors.length > 0 ? { errors } : {}), ...(unsent.length > 0 ? { unsent } : {}) };
+  }
+
+  /**
+   * Seals `plaintext` for `to` exactly as deliver does (the same devices, a fresh seq each, the same
+   * relays and caps) and sends nothing: copies for the outbox to send later (outbox.ts).
+   */
+  async seal(
+    to: string,
+    kind: EnvelopeKindV3,
+    session: { own: string; sid: string },
+    plaintext: object,
+    opts: { onlyDevices?: readonly string[]; beforeSend?: (copies: { did: string; seq: number }[]) => Promise<void> } = {},
+  ): Promise<{ did: string; env: string; targets: { relay: string; cap?: string }[] }[]> {
+    const { targets, outgoing } = await this.sealCopies(to, kind, session, plaintext, opts);
+    return outgoing.map(({ d, env }) => ({ did: d, env, targets: firstCaps(targets) }));
+  }
+
+  private async sealCopies(
+    to: string,
+    kind: EnvelopeKindV3,
+    session: { own: string; sid: string },
+    plaintext: object,
+    opts: { refresh?: boolean; extraCaps?: readonly string[]; hint?: readonly string[]; onlyDevices?: readonly string[]; beforeSend?: (copies: { did: string; seq: number }[]) => Promise<void> },
+  ): Promise<{ targets: SendTarget[]; outgoing: { d: string; env: string }[]; errors: NonNullable<Delivery["errors"]>; sealed: number }> {
     const view = to === this.userId ? await this.ownView() : await this.viewFor(to, { refresh: opts.refresh, hint: opts.hint });
     if (!view) throw new CliError("unknown_user", `no identity document for ${to}: can't find their devices or relays`);
-    const devices = view.devices.filter((d) => !(to === this.userId && d === this.did) && (!opts.onlyDevices || opts.onlyDevices.includes(d)));
+    // This device only when named in onlyDevices (a message to another session of ours here, or a
+    // receipt for one): sealed to itself and sent through a relay like any other copy.
+    const devices = view.devices.filter((d) => (to !== this.userId || d !== this.did || opts.onlyDevices?.includes(d) === true) && (!opts.onlyDevices || opts.onlyDevices.includes(d)));
     const relays = orderRelays(view.head.relays, view.relays).slice(0, 3);
-    const caps = await this.capsFor(to, kind, opts.extraCaps);
+    const caps = await this.capChoicesFor(to, kind, opts.extraCaps);
     const resolveCert = storeCertResolver(this.store);
-    const sentVia = new Set<string>();
-    const errors: { did: string; relay: string; code: string; written?: boolean }[] = [];
+    const errors: NonNullable<Delivery["errors"]> = [];
     // Certificates first (each verified, as before), then one seq block for every copy, then the
     // copies go out together: one round trip for all of the recipient's devices, not one each.
     const ready: { d: string; kpk: Uint8Array }[] = [];
@@ -1063,7 +1422,14 @@ export class App {
       }
     }
     const seqs = ready.length > 0 ? await this.state.nextSeqs(session.own, session.sid, ready.length) : [];
-    const targets = relays.map((r) => ({ relay: r, cap: caps.get(r) })).filter((t) => t.cap !== undefined || kind === "contact");
+    if (opts.beforeSend && ready.length > 0) await opts.beforeSend(ready.map((r, i) => ({ did: r.d, seq: seqs[i] })));
+    const targets: SendTarget[] = relays
+      .map((r) => {
+        const [cap, ...rest] = caps.get(r) ?? [];
+        const fallback = rest.slice(0, MAX_FALLBACK_CAPS);
+        return { relay: r, cap, ...(fallback.length > 0 ? { fallback } : {}) };
+      })
+      .filter((t) => t.cap !== undefined || kind === "contact");
     const outgoing: { d: string; env: string }[] = [];
     for (const [i, { d, kpk }] of ready.entries()) {
       const env = sealEnvelopeV3({
@@ -1084,15 +1450,7 @@ export class App {
       if (targets.length === 0) errors.push({ did: d, relay: "", code: "no-cap" });
       else outgoing.push({ d, env });
     }
-    const sealed = ready.length;
-    const results = await Promise.all(outgoing.map(({ d, env }) => pool.sendEnvelope(env, to, d, kind, targets)));
-    const unsent: NonNullable<Delivery["unsent"]> = [];
-    for (const [i, res] of results.entries()) {
-      for (const r of res.sent) sentVia.add(r);
-      for (const e of res.errors) errors.push({ did: outgoing[i].d, relay: e.relay, code: e.code, ...(e.written ? { written: true } : {}) });
-      if (res.sent.length === 0) unsent.push({ did: outgoing[i].d, env: outgoing[i].env, targets, codes: res.errors.map((e) => e.code) });
-    }
-    return { userId: to, devices: sealed, relays: [...sentVia], ...(errors.length > 0 ? { errors } : {}), ...(unsent.length > 0 ? { unsent } : {}) };
+    return { targets, outgoing, errors, sealed: ready.length };
   }
 
   /** Delivers to our other devices, when there are any (sync, §4.3). */

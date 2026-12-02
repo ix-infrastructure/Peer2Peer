@@ -5,7 +5,8 @@
 // Every read-modify-write runs under the lock, so `p2p watch` and short
 // commands can run at the same time.
 //
-//   keys      this device's secrets (and the identity seed on key holders)
+//   keys      this device's secrets (and the identity seed on key holders); with the keychain backend
+//             only the public part, the secrets in the OS keychain (keystore.ts)
 //   self      name, relays, did, the default circle
 //   sessions  own session rosters, by sid
 //   seq       envelope sequence counters, by (own, sid)
@@ -34,15 +35,22 @@
 //   relayInfo the relays' /.well-known/p2p-relay.json (features and frames), as last fetched
 //   projects  project policies (projects.ts): shared with circles and people, or private (the default)
 //   sessionProjects  the projects each session worked in (projects.ts), by sid
+//   ixNotice  when the one-time "Ix on by default" notice was shown (ix-local.ts)
+//   sandboxNotice  when a front end showed the one-time "deny P2P_HOME to your agent's sandbox" notice (sandbox.ts)
+//   graphMemory  graph memory (graph-memory.ts): what was recorded of each own session, the bounded queue, counters
+//   history, history-<n>  message history (history.ts): sealed with the key in history.key, never plaintext
 
 import type { OutboxDoc } from "./outbox.js";
 import type { ReceiptsDoc } from "./receipts.js";
 import type { RelayInfoRec } from "./relay-info.js";
 import type { ProjectsDoc, SessionProjectsDoc } from "./projects.js";
+import type { GraphMemoryDoc } from "./graph-memory.js";
 import { join } from "node:path";
 import { FileDocBackend, type LockOptions } from "@peer2peer/core/v3/node";
 import type { DocBackend, RotationStatement, StatusBody } from "@peer2peer/core/v3";
 import { debug, step, type Progress } from "./progress.js";
+import { KeyStoreBackend } from "./keystore.js";
+import { OverlayDocBackend } from "./readonly.js";
 
 export interface KeysDoc {
   v: 1;
@@ -134,6 +142,15 @@ export interface XStateSenderDoc {
   rate: Record<string, { start: number; n: number }>;
   /** The sender's one-minute window across all their sessions. */
   all?: { start: number; n: number };
+}
+
+/** One same-device send (Docs.localSends). */
+export interface LocalSend {
+  /** The sending session. */
+  from: string;
+  /** `person`: the person's own terminal session (`tui`, or a send as them); `agent`: any other session. */
+  via: "person" | "agent";
+  at: number;
 }
 
 export interface PeerStatusRec {
@@ -368,6 +385,14 @@ type Docs = {
   xstateSent: Record<string, number>;
   /** Sealed messages no relay accepted yet, retried by `watch` (outbox.ts). */
   outbox: OutboxDoc;
+  /**
+   * Messages one session of this device sent to another session of this device, by `<target sid>|<seq>`:
+   * which session sent it and whether the person did (sessions.ts). Local only, never on the wire: the
+   * receiving side (this same device) reads it to frame the message and to apply the hold rule.
+   */
+  localSends: Record<string, LocalSend>;
+  /** When a message from a bounded session of yours last reached the person's own session (`tui`): for a warning there. */
+  tuiTaint: { at: number; bound: "private" | "shared" };
   /** Delivery receipts (receipts.ts, §4.3). */
   receipts: ReceiptsDoc;
   /** When each (sender, kind) of an envelope this version doesn't know was last noticed (unknown-kinds.ts). */
@@ -378,6 +403,12 @@ type Docs = {
   projects: ProjectsDoc;
   /** Which projects each session has worked in (projects.ts), by sid: sticky until the session ends. */
   sessionProjects: SessionProjectsDoc;
+  /** When this device showed the one-time notice that new installs turn the Ix extension on (ix-local.ts). */
+  ixNotice: { at: number };
+  /** When a front end showed the one-time notice to deny P2P_HOME to its agent's sandbox (sandbox.ts), per front end. */
+  sandboxNotice: { claude?: number; codex?: number };
+  /** Graph memory (graph-memory.ts): this device's sessions' context waiting for the local Ix graph, and counters. */
+  graphMemory: GraphMemoryDoc;
 };
 
 export const sessKey = (own: string, sid: string) => `${own}|${sid}`;
@@ -439,7 +470,14 @@ export class CliState {
     backend?: CliBackend,
     lockOpts: Partial<LockOptions> = {},
   ) {
-    this.backend = backend ?? new FileDocBackend(join(dir, "cli"), lockOpts);
+    // The keys document goes through the key store (keystore.ts): the OS keychain when this home chose it.
+    // `p2p doctor`'s overlay keeps every write in memory: so does the key store (no keychain write, no file touched).
+    this.backend = new KeyStoreBackend(backend ?? new FileDocBackend(join(dir, "cli"), lockOpts), dir, { memoryOnly: backend instanceof OverlayDocBackend });
+  }
+
+  /** The key store in front of this state's documents (keystore.ts). */
+  get keyStore(): KeyStoreBackend {
+    return this.backend as KeyStoreBackend;
   }
 
   async get<K extends keyof Docs>(name: K): Promise<Docs[K] | undefined> {

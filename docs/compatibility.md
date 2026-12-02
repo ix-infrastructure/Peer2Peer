@@ -94,7 +94,7 @@ Pre-release clients from before protocol 3.1 refuse an identity document with a 
 
 Migrated to it: receipts' `rcpt` (`{sid}`), status `agents` (`{all}`) and extension state (`{all}`).
 
-The outbox-downgrade edge of delivery receipts (a message sealed with `rcpt` and sent days later, after its recipient downgraded) becomes moot once both sides are 3.1: a 3.1 receiver ignores an `rcpt` it doesn't understand instead of rejecting the message. Until then, `rcpt` is still added only for a session that is live now, never on the offline path or the outbox-only path.
+The outbox-downgrade edge of delivery receipts (a message sealed with `rcpt` and sent days later, after its recipient downgraded) becomes moot once both sides are 3.1: a 3.1 receiver ignores an `rcpt` it doesn't understand instead of rejecting the message. Until then, `rcpt` is still added only for a session that is live now, never on the offline path, the outbox-only path, or a copy queued because the recipient's relays didn't take it (one already written to a relay connection is resent as sealed, so this edge remains for it).
 
 ### What this client never sends to an older one
 
@@ -136,6 +136,7 @@ Project boundaries (docs/concepts.md "Projects") change no envelope: a private p
   - Frames are requests, not signed objects: a relay ignores frame fields it doesn't know (an older relay ignores `admit`, which then admits nobody). A client that needs a frame field honoured checks the relay's features first. The operator's allowlist (`allow` and `deny`, `RELAY_ALLOW_*`) is local configuration, not wire format.
 - **Older relays.** A relay from before this lists none of these and counts as protocol 3.0 with the baseline frames. A client fetches the file on demand, caches it for a day (`relayInfo`, retried after an hour when a relay doesn't answer), and degrades: it publishes `dinfo` only where every relay lists `identity.lenient`.
 - **Older clients.** An older client never asks, and works with a newer relay as before (the matrix runs old clients against this tree's relay).
+- **Which code answers a send that fails two checks.** It was never specified, and relays may differ (protocol.md §5.4 and the review log's R-L1). From the release after 0.1.4, the reference relay checks rate limits before the signature, so a send that is both over a limit and malformed gets `rate-limited` (or `undeliverable`) instead of `bad-envelope`. Clients of every version handle each of these codes. The CLI's outbox retries `rate-limited` with backoff, so such an envelope fails late rather than at once. Clients must not depend on the precedence.
 
 ## Seeing versions
 

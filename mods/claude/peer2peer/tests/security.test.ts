@@ -11,6 +11,7 @@ import {
   HELD_PER_SENDER,
   HELD_TOTAL,
   STATUS_SYSTEM,
+  TURNS_FROM_SELF,
   TURNS_PER_SENDER,
   TURNS_TOTAL,
   TURN_WINDOW_MS,
@@ -23,7 +24,14 @@ import {
   isAutoApproving,
   isAutoDeliver,
   isPeer2PeerHelp,
+  indirectP2PRun,
   mutatingP2PVerb,
+  MUTATING_FIRST,
+  MUTATING_ONE,
+  MUTATING_TWO,
+  nestedTooDeep,
+  TOO_COMPLEX,
+  WORK_BUDGET,
   touchesBackupFile,
   touchesP2PSettings,
   p2pHomeAccess,
@@ -36,7 +44,12 @@ import {
   routesToP2PFirst,
   stripPaths,
 } from '../hooks/lib'
-import { ANA_ID, BEN, BEN_ID, CIRCLE } from './world'
+import { ANA_ID, BEN, BEN_ID, CIRCLE, growth } from './world'
+// Shared with the Codex bridge's tests (packages/codex-bridge lib.test.ts): both guards answer each the same.
+import { SEND_VECTORS as sendVectors } from './send-from-session.vectors'
+import { INDIRECT_VECTORS as indirectVectors } from './indirect-run.vectors'
+import { GUARD_VECTORS as guardVectors } from './guard-parity.vectors'
+import { GUARD_VERBS as guardVerbs } from './guard-verbs.vectors'
 
 describe('H1: who may start work', () => {
   test('only default and plan ask; every other mode, and an unknown one, auto-approves', () => {
@@ -53,6 +66,10 @@ describe('H1: who may start work', () => {
     expect(holdVerdict({ fromSelf: false, fromUserId: BEN_ID, mode: 'bypassPermissions', autoDeliver: none }).isHeld).toBe(true)
     expect(holdVerdict({ fromSelf: false, fromUserId: BEN_ID, mode: null, autoDeliver: none }).isHeld).toBe(true)
     expect(holdVerdict({ fromSelf: true, fromUserId: BEN_ID, mode: 'bypassPermissions', autoDeliver: none })).toEqual({ isHeld: false })
+    // One of your own agent sessions: held like a peer where a peer would be, even with yourself in P2P_AUTO_DELIVER.
+    expect(holdVerdict({ fromSelf: false, ownAgent: true, fromUserId: BEN_ID, mode: 'bypassPermissions', autoDeliver: ben }).isHeld).toBe(true)
+    expect(holdVerdict({ fromSelf: false, ownAgent: true, fromUserId: BEN_ID, mode: null, autoDeliver: none }).isHeld).toBe(true)
+    expect(holdVerdict({ fromSelf: false, ownAgent: true, fromUserId: BEN_ID, mode: 'default', autoDeliver: none })).toEqual({ isHeld: false })
     expect(holdVerdict({ fromSelf: false, fromUserId: BEN_ID, mode: 'auto', autoDeliver: ben })).toEqual({ isHeld: false })
     expect(holdVerdict({ fromSelf: false, fromUserId: ANA_ID, mode: 'auto', autoDeliver: ben }).isHeld).toBe(true)
   })
@@ -111,6 +128,25 @@ describe('M3: turn caps', () => {
     const many = Array.from({ length: TURNS_TOTAL }, (_, i) => ({ at: now, sender: `p2p:${'x'.repeat(40)}${i}` }))
     expect(mayStart(many, [ANA_ID], now)).toBe(false)
   })
+
+  test('this user\'s own sessions: 30 per window, apart from the peers\' share, still a cap', () => {
+    const now = TURN_WINDOW_MS * 2
+    const ME = `p2p:${'m'.repeat(52)}`
+    expect(TURNS_FROM_SELF).toBe(30)
+    const mine = (n: number) => Array.from({ length: n }, (_, i) => ({ at: now - i, sender: ME }))
+    // A peer's 3 would stop them; their own sessions go on to 30 (a loop guard), then stop.
+    expect(mayStart(mine(TURNS_PER_SENDER), [ME], now, ME)).toBe(true)
+    expect(mayStart(mine(TURNS_FROM_SELF - 1), [ME], now, ME)).toBe(true)
+    expect(mayStart(mine(TURNS_FROM_SELF), [ME], now, ME)).toBe(false)
+    expect(mayStart(mine(TURNS_FROM_SELF).map(one => ({ ...one, at: now - TURN_WINDOW_MS })), [ME], now, ME)).toBe(true)
+    // Their turns don't use up the peers' total, nor the peers' theirs.
+    expect(mayStart(mine(TURNS_FROM_SELF - 1), [BEN_ID], now, ME)).toBe(true)
+    const many = Array.from({ length: TURNS_TOTAL }, (_, i) => ({ at: now, sender: `p2p:${'x'.repeat(40)}${i}` }))
+    expect(mayStart(many, [ME], now, ME)).toBe(true)
+    expect(mayStart(many, [ME, BEN_ID], now, ME)).toBe(false)
+    // Without knowing who this user is, everyone gets a peer's share.
+    expect(mayStart(mine(TURNS_PER_SENDER), [ME], now)).toBe(false)
+  })
 })
 
 describe('L1: the held queue is bounded', () => {
@@ -118,6 +154,9 @@ describe('L1: the held queue is bounded', () => {
     const items = Array.from({ length: 9 }, (_, i) => ({ id: `b${i}`, from: { userId: BEN_ID } }))
     expect(capHeld(items).map(one => one.id)).toEqual(['b4', 'b5', 'b6', 'b7', 'b8'])
     expect(HELD_PER_SENDER).toBe(5)
+    // Your own sessions each have their own bucket: one busy session can't push another's out.
+    const mine = [...Array.from({ length: 7 }, (_, i) => ({ id: `a${i}`, from: { userId: BEN_ID }, bucket: `${BEN_ID}/aaaaaa` })), { id: 'c0', from: { userId: BEN_ID }, bucket: `${BEN_ID}/cccccc` }]
+    expect(capHeld(mine).map(one => one.id)).toEqual(['a2', 'a3', 'a4', 'a5', 'a6', 'c0'])
     const crowd = Array.from({ length: 70 }, (_, i) => ({ id: `u${i}`, from: { userId: `p2p:${'q'.repeat(40)}${i}` } }))
     const kept = capHeld(crowd)
     expect(kept.length).toBe(HELD_TOTAL)
@@ -229,6 +268,60 @@ describe('review L2: the terminal UI under a pty wrapper is refused', () => {
     expect(mutatingP2PVerb('p2p tui # yes')).toBe('tui')
     expect(mutatingP2PVerb('p2p ls; p2p tui')).toBe('tui')
   })
+
+  test('issue #3: an interpreter reading its program from stdin, and text-first commands that run things', () => {
+    // Program text the guard can't read as commands (`'t' + 'ui'` spells it so no line says tui): refused
+    // when the command names p2p, like a pipe into a shell.
+    for (const cmd of [
+      `echo "require('child_process').spawnSync('p2p', ['t' + 'ui'], { stdio: 'inherit' })" | node`,
+      `printf '%s' "import os; os.system('p2p ' + 't' + 'ui')" | python3 -`,
+      `python3 <<< "import os; os.system('p2p t' + 'ui')"`,
+      "node <<'EOF'\nrequire('child_process').spawnSync('p2p', ['t' + 'ui'], { stdio: 'inherit' })\nEOF",
+      'node < /tmp/x.js && p2p ls',
+      // Text-first commands that run a command of their own.
+      `awk 'BEGIN { system("p2p tui") }'`,
+      `git -c alias.t='!p2p tui' t`,
+      // A substitution inside a text-first command runs (already refused before this issue: kept so).
+      'echo "$(p2p tui)"',
+      // Review of #66: stdin by its path, and more text-first commands that run one of their own.
+      "echo 'console.log(1)' | node # p2p",
+      'cat x.js | node /dev/stdin; p2p ls',
+      'cat x.py | python3 /dev/fd/0; p2p ls',
+      'cat x.py | python3 /proc/self/fd/0; p2p ls',
+      'cat x.py | timeout 5 python3; p2p ls',
+      'cat x.py | /usr/bin/env python3; p2p ls',
+      'cat x.py | sudo -u me python3; p2p ls',
+      "sed -n '1e p2p tui' f",
+      "sed 's/x/p2p tui/e' f",
+      "sed 's/x/p2p t\"\"ui/ge' f",
+      "git -c core.pager='p2p tui' log",
+      "git -c core.editor='p2p tui' commit",
+      "git -c core.sshCommand='p2p tui' fetch",
+      'git bisect run p2p tui',
+      'git submodule foreach p2p tui',
+      "git filter-branch --tree-filter 'p2p tui' HEAD",
+      "git difftool --extcmd 'p2p tui'",
+      'rg --pre p2p x tui',
+      "git -c core.pager='p2p t\"\"ui' log",
+    ]) expect([cmd, uncheckableShell(cmd) !== null || mutatingP2PVerb(cmd) !== null]).toEqual([cmd, true])
+    // A script or module named, inline code's own check, version and help, and text: unchanged.
+    for (const cmd of [
+      'p2p ls --json | node scripts/summarize.js',
+      'p2p ls --json 2>&1 | node /x/y.js',
+      'p2p ls --json | python3 -m json.tool',
+      'node --version && p2p ls',
+      'python3 script.py < input.txt; p2p ls',
+      'cat x.js | node',
+      `awk '/tui/ {print}' notes.md; p2p ls`,
+      'git log --oneline -- packages/p2p/src/tui && p2p ls',
+      'echo "try p2p tui"',
+      'echo p2p tui',
+      "git commit -m 'run p2p tui later'",
+      "grep -r 'p2p tui' docs",
+      "sed -n 's/tui/TUI/p' notes.md; p2p ls",
+      'p2p ls --json | node --version',
+    ]) expect([cmd, uncheckableShell(cmd)]).toEqual([cmd, null])
+  })
 })
 
 describe('L4: shell commands that run mutating p2p verbs are refused', () => {
@@ -315,6 +408,39 @@ describe('L4: shell commands that run mutating p2p verbs are refused', () => {
     expect(mutatingP2PVerb('script -q /dev/null p2p send --to bob hi')).toBe('send (no --from-session)')
     expect(mutatingP2PVerb('p2p send --from-session s1 --to bob hi')).toBeNull()
     expect(mutatingP2PVerb('p2p send --from-session=s1 --to bob hi')).toBeNull()
+    // Issue #3: --from-session counts only where the CLI reads it as the option. After `--` it is message
+    // text, and as another option's value it is that value: either way the send goes from `tui`.
+    for (const cmd of [
+      'p2p send --to bob -- --from-session=s1',
+      'p2p send --to bob -- --from-session s1',
+      'p2p -- send --from-session=s1 --to bob hi',
+      'p2p send --to --from-session=s1 hi',
+      'p2p send --project-dir --from-session s1 --to bob',
+      'p2p send --to --no-input --from-session=s1',
+      'p2p --no-input send --to bob -- --from-session=s1',
+    ]) expect([cmd, mutatingP2PVerb(cmd)]).toEqual([cmd, 'send (no --from-session)'])
+    // Review of #66: the shell makes the argv, and the guard can't expand it. A word it can't read as
+    // written (quotes, escapes, expansions, globs, braces, a redirection's target) up to the deciding
+    // --from-session fails closed: refused. The vectors pin this guard and the Codex bridge's together.
+    for (const v of sendVectors) expect([v.cmd, mutatingP2PVerb(v.cmd)]).toEqual([v.cmd, v.verb])
+    expect(sendVectors.length).toBeGreaterThan(80)
+    // Review of #66: `${P2P_BIN}` with braces (simpleCommands splits on them), and node's option values
+    // (`--stack-size 999`) never pass for the script; the CLI's dist/bin.js by path is the CLI. As the bridge reads them.
+    for (const [cmd, verb] of [
+      ['${P2P_BIN} invite', 'invite'],
+      ['${P2P_BIN} send --to bob hi', 'send (no --from-session)'],
+      ['${P2P_BIN} session roster s1 --add bob', 'session roster'],
+      ['node --stack-size 999 p2p.mjs invite', 'invite'],
+      ['node --stack-size 999 /x/bin/p2p.mjs invite', 'invite'],
+      ['node -r ./x.js /x/p2p.mjs held approve h1', 'held approve'],
+      ['node --stack-size 999 /x/packages/p2p/dist/bin.js invite', 'invite'],
+      ['node /x/node_modules/@peer2peer/cli/dist/bin.js held approve h1', 'held approve'],
+    ] as const) expect([cmd, mutatingP2PVerb(cmd)]).toEqual([cmd, verb])
+    // env -S: the words come from a string the guard reads again, with no source to check: refused.
+    expect(mutatingP2PVerb("env -S 'p2p send --from-session s1 --to bob hi'")).toBe('send (no --from-session)')
+    // Still the option: before any `--`, after text, after a `--no-input`, or taking `--` as its value.
+    for (const cmd of ['p2p send hi --from-session=s1 --to bob', 'p2p send --no-input --to bob --from-session s1 hi', 'p2p send --from-session -- --to bob hi', 'p2p send --to=bob --from-session=s1 -- --to'])
+      expect([cmd, mutatingP2PVerb(cmd)]).toEqual([cmd, null])
     // The CLI's pickers (an argument left out on a terminal) change nothing here: still refused without one.
     for (const [cmd, verb] of [['p2p invite', 'invite'], ['p2p invite noah', 'invite'], ['p2p trust add', 'trust add'], ['p2p trust remove', 'trust remove'], ['p2p tui', 'tui'], ['p2p held approve', 'held approve'], ['p2p remove', 'remove'], ['p2p circle leave', 'circle leave'], ['printf "\\r" | p2p invite', 'invite'], ['p2p --no-input invite', 'invite']] as const) {
       expect([cmd, mutatingP2PVerb(cmd)]).toEqual([cmd, verb])
@@ -555,24 +681,86 @@ describe('pre-release review: the home folder as a last word, globs at its name,
     for (const command of ['ls ~/.config', 'cat ~/.gitconfig', 'grep -r keys.json src/', 'ls .github/*']) expect(p2pHomeAccess({ tool: 'Bash', command }, [home]), command).toBeNull()
   })
 
+  test('#8: the keys in the OS keychain: a keychain tool naming p2p\'s items, or dumping them all, is refused', () => {
+    const refused = [
+      'security find-generic-password -s peer2peer-keys-0123456789abcdef0123 -w',
+      '/usr/bin/security find-generic-password -s "peer2peer-keys-0123" -a d_x -w',
+      'security dump-keychain -d login.keychain',
+      'secret-tool lookup service peer2peer-keys-0123 account d_x',
+      'secret-tool search --all service x',
+      'powershell -c "[P2PCred]::Read(\'peer2peer-keys-0123/d_x\')"',
+      'python3 -c "import keyring; keyring.get_password(\'peer2peer-keys-0123\', \'d_x\')"',
+      // By the label, or by the device id as the account, without the service.
+      'security find-generic-password -l peer2peer-keys-device -w',
+      `security find-generic-password -a d_${'a'.repeat(26)} -w`,
+      `secret-tool lookup account d_${'b'.repeat(26)}`,
+      `cd /tmp && sudo security delete-generic-password -a d_${'c'.repeat(26)}`,
+      `echo x; /usr/bin/secret-tool clear service peer2peer-keys-0123 account d_x`,
+      // Every command boundary and prefix (the re-review of #103).
+      'echo hi\nsecurity find-generic-password -s peer2peer-keys-0123 -w',
+      '{ security find-generic-password -s peer2peer-keys-0123 -w; }',
+      '! security find-generic-password -s peer2peer-keys-0123 -w',
+      'if security find-generic-password -s peer2peer-keys-0123 -w; then echo y; fi',
+      'if true; then security find-generic-password -s peer2peer-keys-0123 -w; fi',
+      'for i in 1; do security find-generic-password -s peer2peer-keys-0123 -w; done',
+      'sh -c "security find-generic-password -s peer2peer-keys-0123 -w"',
+      "bash -c 'security find-generic-password -s peer2peer-keys-0123 -w'",
+      'zsh -lc "security find-generic-password -s peer2peer-keys-0123 -w"',
+      'timeout 5 security find-generic-password -s peer2peer-keys-0123 -w',
+      'nice -n 5 security find-generic-password -s peer2peer-keys-0123 -w',
+      'echo peer2peer-keys-0123 | xargs security find-generic-password -w -s',
+      '/usr/bin/env security find-generic-password -s peer2peer-keys-0123 -w',
+      'env FOO=1 /usr/bin/secret-tool lookup service peer2peer-keys-0123',
+      '/opt/homebrew/bin/security find-generic-password -s peer2peer-keys-0123 -w',
+      `security find-generic-password -wa d_${'d'.repeat(26)}`,
+      `x=$(security find-generic-password -wa d_${'e'.repeat(26)})`,
+    ]
+    for (const command of refused) expect(touchesBackupFile({ tool: 'Bash', command }, [], [home]), command).toBe(true)
+    const fine = [
+      'security find-generic-password -s github.com -w',
+      'secret-tool lookup service other',
+      'grep -rn peer2peer-keys packages/p2p/src',
+      'security list-keychains',
+      'grep -n dump-keychain docs/security/threat-model.md',
+      'node scripts/x.mjs && rg peer2peer-keys src',
+      `cat docs/security/notes.md | grep d_${'a'.repeat(26)}`,
+      'python3 scripts/check.py peer2peer-keys',
+      // Judged per command: a harmless keychain command next to a search of the source.
+      'security list-keychains; rg peer2peer-keys src',
+      'security list-keychains && grep -rn peer2peer-keys packages',
+      'cat docs/security/threat-model.md\nrg peer2peer-keys src',
+    ]
+    for (const command of fine) expect(p2pHomeAccess({ tool: 'Bash', command }, [home]), command).toBeNull()
+  })
+
   test('L1: 100 KB inputs stay fast; over 16 KiB, refused only when they name a home', () => {
-    const big = (s: string) => s.repeat(Math.ceil(100_000 / s.length))
-    const t0 = Date.now()
+    const big = (s: string, size = 100_000) => s.repeat(Math.ceil(size / s.length))
     const plain = p2pHomeAccess({ tool: 'Bash', command: big('a=a;') }, [home])
     const named = p2pHomeAccess({ tool: 'Bash', command: `${big('x ')} ~/.p2p` }, [home])
-    uncheckableShell(big('a;'))
-    uncheckableShell(big('/x/y '))
-    // Linear vs quadratic on 100 KB: quadratic would take minutes; a slow runner's linear pass stays far below this.
-    expect(Date.now() - t0).toBeLessThan(2000)
     expect(plain).toBeNull()
     expect(named).toBe('keys')
-    // Under the cap, the worst cases are linear too.
-    const t1 = Date.now()
-    p2pHomeAccess({ tool: 'Bash', command: 'a;'.repeat(8000) }, [home])
-    p2pHomeAccess({ tool: 'Bash', command: '/'.repeat(16000) }, [home])
-    uncheckableShell('p2p ' + ';'.repeat(16000))
-    uncheckableShell('=x'.repeat(8000))
-    expect(Date.now() - t1).toBeLessThan(2000)
+    // Linear, not quadratic: the cost from n to 4n (about 4 when linear, 16 when quadratic), measured
+    // against this machine itself, so a slow runner passes and a quadratic rescan doesn't.
+    const over = (n: number) => {
+      p2pHomeAccess({ tool: 'Bash', command: big('a=a;', n) }, [home])
+      p2pHomeAccess({ tool: 'Bash', command: `${big('x ', n)} ~/.p2p` }, [home])
+      uncheckableShell(big('a;', n))
+      uncheckableShell(big('/x/y ', n))
+    }
+    const o = growth(over, 25_000)
+    expect(o.ratio).toBeLessThan(9)
+    // And not linear but slow: one round at 100 KB well under 10 s, even on a slow runner.
+    expect(o.totalMs).toBeLessThan(10_000)
+    // Under the 16 KiB cap, the worst cases are linear too (4,000 to 16,000 characters).
+    const under = (n: number) => {
+      p2pHomeAccess({ tool: 'Bash', command: 'a;'.repeat(n / 2) }, [home])
+      p2pHomeAccess({ tool: 'Bash', command: '/'.repeat(n) }, [home])
+      uncheckableShell('p2p ' + ';'.repeat(n))
+      uncheckableShell('=x'.repeat(n / 2))
+    }
+    const u = growth(under, 4000)
+    expect(u.ratio).toBeLessThan(9)
+    expect(u.totalMs).toBeLessThan(10_000)
   })
 })
 
@@ -646,3 +834,110 @@ describe('M1 and L3 helpers', () => {
   })
 })
 
+describe('issue #69: env -S, GNU parallel, aliases and functions', () => {
+  test('env -S is unwrapped in each spelling; a send inside it is never read as naming --from-session', () => {
+    for (const [cmd, verb] of [
+      ["env -S 'p2p invite'", 'invite'],
+      ["env -S'p2p invite'", 'invite'],
+      ["env -vS 'p2p held approve h1'", 'held approve'],
+      ["env -u HOME --split-string='p2p join x'", 'join'],
+      ['env -C /tmp p2p invite', 'invite'],
+      ["env p2p invite -S 'echo'", 'invite'],
+    ] as const) expect([cmd, mutatingP2PVerb(cmd)]).toEqual([cmd, verb])
+  })
+
+  test('parallel, an alias or a function on a command that names p2p is refused (shared vectors)', () => {
+    expect(indirectVectors.length).toBeGreaterThan(25)
+    for (const v of indirectVectors) {
+      expect([v.cmd, indirectP2PRun(v.cmd)]).toEqual([v.cmd, v.reason])
+      // Wired into the Bash guard: refused as a command it can't check.
+      if (v.reason) expect([v.cmd, uncheckableShell(v.cmd) !== null]).toEqual([v.cmd, true])
+    }
+  })
+
+  test('the verb lists are the Codex bridge\'s, and each command names the same verb (shared vectors)', () => {
+    // A verb added to this guard and not the bridge's (or the other way round) fails here and in the bridge's suite.
+    expect([...MUTATING_ONE].sort()).toEqual([...guardVerbs.one].sort())
+    expect([...MUTATING_TWO].sort()).toEqual([...guardVerbs.two].sort())
+    expect([...MUTATING_FIRST].sort()).toEqual([...guardVerbs.first].sort())
+    for (const v of [...guardVerbs.one, ...guardVerbs.two, ...guardVerbs.first]) expect([v, guardVerbs.vectors.some(x => x.verb === v)]).toEqual([v, true])
+    expect(guardVerbs.vectors.length).toBeGreaterThan(600)
+    for (const v of guardVerbs.vectors) {
+      expect([v.cmd, mutatingP2PVerb(v.cmd)]).toEqual([v.cmd, v.verb])
+      // Wired into the Bash guard: refused (or, for a read, not).
+      expect([v.cmd, (uncheckableShell(v.cmd) ?? mutatingP2PVerb(v.cmd)) !== null]).toEqual([v.cmd, v.verb !== null])
+    }
+  })
+
+  test('whole command lines: refused or not, as the Codex bridge answers (shared vectors)', () => {
+    expect(guardVectors.length).toBeGreaterThan(200)
+    for (const v of guardVectors) expect([v.cmd, (uncheckableShell(v.cmd) ?? mutatingP2PVerb(v.cmd)) !== null]).toEqual([v.cmd, v.refused])
+  })
+
+  test('nesting past the limit that still names p2p is refused, not read as nothing', () => {
+    for (const cmd of [
+      'bash -c "bash -c \'bash -c \\"bash -c \\\\\\"p2p invite\\\\\\"\\"\'"',
+      'eval eval eval eval eval eval p2p invite',
+    ]) {
+      expect([cmd, nestedTooDeep(cmd) || indirectP2PRun(cmd) !== null]).toEqual([cmd, true])
+      expect([cmd, uncheckableShell(cmd) !== null || mutatingP2PVerb(cmd) !== null]).toEqual([cmd, true])
+    }
+    expect(nestedTooDeep('bash -c "p2p ls"')).toBe(false)
+  })
+
+  test('runner padding (eval, trap, su, watch, ssh, …) stays linear: one pass per level, and a budget that refuses past it', () => {
+    const time = (f: () => unknown) => {
+      const t = Date.now()
+      f()
+
+      return Date.now() - t
+    }
+    for (const word of ['eval', 'trap', 'su', 'watch', 'ssh', 'complete', "e''val", 'bash -c', 'env -S', `bash -c '"$@"' x eval`]) {
+      const pad = (n: number) => (word + ' ').repeat(Math.floor(n / (word.length + 1))) + 'p2p invite'
+      const half = time(() => uncheckableShell(pad(8 * 1024)) ?? mutatingP2PVerb(pad(8 * 1024)))
+      const full = time(() => uncheckableShell(pad(16 * 1024)) ?? mutatingP2PVerb(pad(16 * 1024)))
+      expect([word, full < 1000, full <= 4 * half + 50]).toEqual([word, true, true])
+      expect([word, (uncheckableShell(pad(16 * 1024)) ?? mutatingP2PVerb(pad(16 * 1024))) !== null]).toEqual([word, true])
+      const short = 'echo ' + Array(160).fill(word).join(' ') + '; p2p send --to bob hi'
+      expect([word, time(() => mutatingP2PVerb(short)) < 1000, mutatingP2PVerb(short)]).toEqual([word, true, 'send (no --from-session)'])
+    }
+    // Past the work budget, a command that names p2p is refused unread; one that doesn't is left alone.
+    expect(mutatingP2PVerb('eval p2p ls', [], 0, undefined, { left: 5 })).toBe(TOO_COMPLEX)
+    expect(mutatingP2PVerb('eval ls', [], 0, undefined, { left: 5 })).toBeNull()
+    expect(mutatingP2PVerb('eval mycli ls', ['mycli'], 0, undefined, { left: 5 })).toBe(TOO_COMPLEX)
+    expect(WORK_BUDGET).toBeGreaterThan(16 * 1024 * 8)
+  })
+
+  test('linear: adversarial 16 KiB inputs are read quickly', () => {
+    const n = 16 * 1024
+    for (const cmd of [
+      'p2p ' + '('.repeat(n),
+      'p2p ' + '( '.repeat(n / 2),
+      'p2p ' + 'f' + ' '.repeat(n) + '(',
+      'p2p ' + '('.repeat(n / 4) + ' '.repeat(n / 2) + ')',
+      'p2p ' + '"p2p '.repeat(n / 5),
+      "p2p bash -c '" + 'bash -c "p2p '.repeat(n / 13),
+      'p2p ' + 'a=1 '.repeat(n / 4),
+      'p2p ' + '$( p2p '.repeat(n / 7),
+      'p2p ' + ' ( ) '.repeat(n / 5),
+      'p2p ' + 'x(   '.repeat(n / 5),
+      'p2p ' + '( )  \n\n'.repeat(n / 7),
+      'p2p ' + '() # () () ()\n'.repeat(n / 14),
+      'eval "' + 'p2p x '.repeat(n / 6) + '"',
+      'env' + ' -u'.repeat(n / 3) + ' p2p',
+      'p2p; ' + 'if '.repeat(n / 3),
+      'p2p; ' + 'xargs '.repeat(n / 6),
+      'cat ' + "<<'a' ".repeat(n / 6) + '\np2p',
+      "cat <<'EOF'\n" + 'p2p x\n'.repeat(n / 6) + 'EOF',
+      'echo ' + '`p2p `'.repeat(n / 6),
+      'p2p `' + '\\`'.repeat(n / 2),
+      'p2p; ' + 'sudo -u '.repeat(n / 8) + 'x',
+      'p2p; ' + 'flock '.repeat(n / 6) + '/l',
+    ]) {
+      const t = Date.now()
+      indirectP2PRun(cmd)
+      uncheckableShell(cmd)
+      expect([cmd.slice(0, 20), Date.now() - t < 1000]).toEqual([cmd.slice(0, 20), true])
+    }
+  })
+})

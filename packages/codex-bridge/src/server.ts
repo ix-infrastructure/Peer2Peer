@@ -21,7 +21,7 @@ import { lineFeeder, McpServer } from "./mcp.js";
 import { nodeExec, P2P } from "./p2p.js";
 import { makeTools, refuseMutating, serverInstructions } from "./tools.js";
 
-export const BRIDGE_VERSION = "0.1.0";
+export const BRIDGE_VERSION = "0.1.4";
 
 export type Env = Record<string, string | undefined>;
 
@@ -137,6 +137,10 @@ export function sanitizeReport(raw: unknown): HookReport {
     ...(Array.isArray(r.dirs) ? { dirs: r.dirs.filter((f): f is string => typeof f === "string" && isAbsolute(f) && f.length <= 4096).slice(0, 256) } : {}),
     // Only narrows: a report can make the session private, never the reverse.
     ...(r.over === true || (Array.isArray(r.dirs) && r.dirs.length > 256) ? { over: true } : {}),
+    // Why (the CLI's OverWhy words), only alongside `over`: a word the CLI doesn't know counts as `front` there.
+    ...(r.over === true || (Array.isArray(r.dirs) && r.dirs.length > 256)
+      ? { overWhy: [...new Set([...(Array.isArray(r.overWhy) ? r.overWhy.filter((w): w is string => typeof w === "string" && /^[a-z]{1,16}$/.test(w)).slice(0, 8) : []), ...(Array.isArray(r.dirs) && r.dirs.length > 256 ? ["folders"] : [])])] }
+      : {}),
   };
 }
 
@@ -177,12 +181,18 @@ export async function runMcpServer(o: McpOptions): Promise<void> {
   const bin = p2pBin && isAbsolute(p2pBin) ? [p2pBin] : o.bin;
   // The person token (projects.ts): this bridge speaks for the person's session, so its p2p runs pass it
   // (the session is registered, its sends are its own). The model's shell never has it.
-  // Only `p2p` and `p2p watch` get it (`extra`); childEnv never passes one through (CHILD_P2P_DENY), so
-  // `codex queue` and anything else this bridge runs can't.
-  const token = personTokenOf(home);
-  const front = token ? { P2P_PERSON_TOKEN: token } : {};
+  // Only the short `p2p` runs get it (`extra`, below), never the long-lived `p2p watch` (childWatch); and
+  // childEnv never passes one through from this bridge's own environment (CHILD_P2P_DENY), so `codex
+  // queue` and anything else this bridge runs can't.
+  // Read for every run, never kept: the CLI derives it from the identity's device key and the home's salt,
+  // replaces person.key when an identity is created or restored on this home (a join in the person's
+  // terminal while this session runs), and refuses the old one.
+  const front = () => {
+    const token = personTokenOf(home);
+    return token ? { P2P_PERSON_TOKEN: token } : {};
+  };
   // Every `p2p` child runs without project-settable node/loader variables (NODE_OPTIONS, DYLD_*, ...).
-  const p2p = new P2P(nodeExec(childEnv(env, front)), bin);
+  const p2p = new P2P(nodeExec(() => childEnv(env, front())), bin);
   let entry: Entry | null = null;
   const bridge: Bridge = new Bridge({
     p2p,

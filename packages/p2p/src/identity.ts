@@ -60,11 +60,15 @@ import {
 import { capPeek, certDid, defaultLabel, defaultName, joinCapOf, newKeysDoc, type App } from "./app.js";
 import { defaultRelays, normalizeRelays } from "./config.js";
 import { CliError } from "./errors.js";
+import { isOwnRelay, isPrivateRelayHost, PRIVATE_RESOLVE_MARK, privateGuardLookup, privateRelayMessage } from "./shortcode.js";
 import { fetchTips, linkGet, linkPut, openLinkConnection, relayCode, sleep } from "./relay-client.js";
 import type { SelfDoc } from "./state.js";
 import { exportAll, sendSync, verifiedIssuedCap } from "./sync.js";
 import { receiving } from "./inbound.js";
 import { recordJoin, resignJoin } from "./circle-ops.js";
+import { setupIx, type SetupIx } from "./ix-local.js";
+import { renewPersonToken } from "./projects.js";
+import { forgetKeychainItem } from "./keystore.js";
 
 // ---------------------------------------------------------------------------
 // init
@@ -79,12 +83,28 @@ export interface InitResult {
   failed: { relay: string; code: string }[];
 }
 
+/** The `p2p` command as the person types it here (Windows PowerShell blocks npm's p2p.ps1 shim; p2p.cmd works everywhere on Windows). */
+export function p2pCommand(platform: NodeJS.Platform = process.platform): string {
+  return platform === "win32" ? "p2p.cmd" : "p2p";
+}
+
+/**
+ * Why a new identity can't be made here (no relay anywhere), naming the three ways in. There is
+ * no default relay, by design (bring your own relay).
+ */
+export function noRelaysReason(home: string, platform: NodeJS.Platform = process.platform): string {
+  const p = p2pCommand(platform);
+  return (
+    `no relays configured. Already use Peer2Peer on another device? Run \`p2p link start\` there, then \`${p} link join <code>\` here (one identity, not a second one). ` +
+    `Have an invite? \`${p} join <invite link or code>\`. ` +
+    `Starting a new identity? Pass --relay wss://… (1–5, your group's relay), or set P2P_DEFAULT_RELAYS, or "defaultRelays" in ${home}/config.json`
+  );
+}
+
 export async function init(app: App, opts: { name?: string; relays?: string[] }): Promise<InitResult> {
   if (await app.load(false)) throw new CliError("already_initialized", `${app.home} already holds an identity (${app.userId})`);
   const relays = opts.relays && opts.relays.length > 0 ? normalizeRelays(opts.relays) : defaultRelays(app.env, app.file);
-  if (relays.length === 0) {
-    throw new CliError("no_relays", `no relays configured: pass --relay wss://… (1–5), or set P2P_DEFAULT_RELAYS, or "defaultRelays" in ${app.home}/config.json`);
-  }
+  if (relays.length === 0) throw new CliError("no_relays", noRelaysReason(app.home));
   const name = opts.name ?? defaultName();
   if (!isValidName(name)) throw new CliError("usage", "--name must match [a-z0-9._-]{1,32}");
   const ik = generateIdentityKey();
@@ -93,6 +113,10 @@ export async function init(app: App, opts: { name?: string; relays?: string[] })
   const doc = createIdentityDoc(ik, { ver: 1, prev: null, name, relays, devices: [device.did], keyholders: [device.did], by: device.did, certs: [cert] });
   const keys = newKeysDoc(ik.userId, device, cert, ik);
   const self: SelfDoc = { name, relays, createdAt: Date.now() };
+  // A person.key from before this identity existed no longer counts (projects.ts renewPersonToken).
+  // Replaced before any key is written: if that fails, no identity is made here.
+  renewPersonToken(app.home, keys.spk);
+  app.identityMadeHere = true;
   await app.state.put("keys", keys);
   await app.state.put("self", self);
   app.setKeys(keys, self);
@@ -124,17 +148,36 @@ export interface SetupResult {
   failed?: { relay: string; code: string }[];
   /** Present only when the phrase was saved (`file`) or printing was asked for (`phrase`). */
   backup?: { file?: string; phrase?: string };
+  /** Ix, optional and recommended (ix-local.ts setupIx): found, enabled, recommended (with the command for the person to run), and what to do when it isn't on. Never installed for them. */
+  ix?: SetupIx;
+  /** This device is the only key holder and the backup phrase was never shown or saved (`p2p backup show`). */
+  backupNeeded?: true;
 }
 
 export const BACKUP_FILE_NAME = "backup-phrase.txt";
 
-export async function setup(app: App, opts: { name?: string; relays?: string[]; backup?: "file" | "print" | "none"; backupFile?: string }): Promise<SetupResult> {
+export type BackupMode = "file" | "print" | "none";
+
+export async function setup(
+  app: App,
+  opts: {
+    name?: string;
+    relays?: string[];
+    backup?: BackupMode;
+    backupFile?: string;
+    ix?: boolean;
+    /** Asked only once an identity was created here (never before its key exists), when `backup` isn't given. */
+    chooseBackup?: (created: InitResult) => Promise<BackupMode>;
+  },
+): Promise<SetupResult> {
   let created = false;
   let pub: { published: string[]; failed: { relay: string; code: string }[] } | undefined;
+  let backupMode = opts.backup;
   if (!(await app.load(false))) {
     const r = await init(app, { name: opts.name, relays: opts.relays });
     created = true;
     pub = { published: r.published, failed: r.failed };
+    if (backupMode === undefined && opts.chooseBackup) backupMode = await opts.chooseBackup(r);
   }
   const v = await app.ownView();
   const out: SetupResult = {
@@ -146,7 +189,13 @@ export async function setup(app: App, opts: { name?: string; relays?: string[]; 
     created,
     ...(pub ?? {}),
   };
-  if (opts.backup === "file") {
+  try {
+    out.ix = await setupIx(app, created, { reoffer: opts.ix === true });
+  } catch (e) {
+    // Never fails a setup: Ix is optional.
+    out.ix = { found: false, installed: false, recommended: false, enabled: false, hint: `couldn't check for Ix: ${sanitizePeerText((e as Error).message, 200)}` };
+  }
+  if (backupMode === "file") {
     const path = opts.backupFile ?? join(app.home, BACKUP_FILE_NAME);
     const { phrase } = await backupShow(app);
     try {
@@ -158,9 +207,11 @@ export async function setup(app: App, opts: { name?: string; relays?: string[]; 
     }
     await chmod(path, 0o600);
     out.backup = { file: path };
-  } else if (opts.backup === "print") {
+  } else if (backupMode === "print") {
     out.backup = { phrase: (await backupShow(app)).phrase };
   }
+  // This device is the only key holder and its phrase was never shown: losing it loses the identity.
+  if (!out.backup && app.isKeyholder && v.head.keyholders.length < 2 && !app.self?.backupShown) out.backupNeeded = true;
   return out;
 }
 
@@ -184,12 +235,16 @@ export interface RelaysChange {
   revokedAtRemoved?: number;
 }
 
-async function changeRelays(app: App, f: (cur: string[]) => string[]): Promise<RelaysChange> {
+async function changeRelays(app: App, f: (cur: string[]) => string[], removing: readonly string[] = []): Promise<RelaysChange> {
   app.requireKeyholder("Changing your relays");
   await app.connectAndDrain();
-  const pub = await app.publishNext((p) => {
-    p.relays = f(p.relays);
-  });
+  const pub = await app.publishNext(
+    (p) => {
+      p.relays = f(p.relays);
+    },
+    // #67: removing a relay must work even while it serves versions that don't connect (App.ownStrictFallback).
+    { removing },
+  );
   const re = await reissueForRelays(app);
   return { relays: [...(await app.ownView()).head.relays], ver: pub.ver, published: pub.ok, failed: pub.failed, ...re };
 }
@@ -249,24 +304,33 @@ export async function relaysAdd(app: App, url: string): Promise<RelaysChange> {
   return changeRelays(app, (list) => [...list.filter((x) => x !== r), r]);
 }
 
-/** Removes a relay (at least one must stay). The removed relay gets the new version too, so it stops admitting removed state. */
-export async function relaysRemove(app: App, url: string): Promise<RelaysChange> {
-  const r = normalizeRelays([url])[0];
+/**
+ * Removes relays (at least one must stay), in one new version. The removed relays get it too, so they stop
+ * admitting removed state. Several at once (#78 review): two relays that both went silent while holding a
+ * newer version each hold up removing the other one alone (App.ownPendingGuard).
+ */
+export async function relaysRemove(app: App, urls: string | readonly string[]): Promise<RelaysChange> {
+  const rs = [...new Set(normalizeRelays(typeof urls === "string" ? [urls] : [...urls]))];
+  if (rs.length === 0) throw new CliError("usage", "name the relay to remove");
   const cur = (await app.ownView()).head.relays;
-  if (!cur.includes(r)) throw new CliError("not_found", `${r} is not one of your relays`);
-  if (cur.length === 1) throw new CliError("usage", "that is your only relay: add another first");
-  // Caps naming the dropped relay, captured before the re-issue adds new ones.
-  const old = (await app.store.listCapsIssued()).filter((c) => c.iss === app.userId && c.relays.includes(r));
-  const out = await changeRelays(app, (list) => list.filter((x) => x !== r));
-  // review L2: revoke them at the dropped relay only (our devices are still in its allowlist). Other
+  for (const r of rs) if (!cur.includes(r)) throw new CliError("not_found", `${r} is not one of your relays`);
+  if (cur.every((r) => rs.includes(r))) throw new CliError("usage", cur.length === 1 ? "that is your only relay: add another first" : "at least one relay must stay: add another first");
+  // Caps naming a dropped relay, captured before the re-issue adds new ones.
+  const old = (await app.store.listCapsIssued()).filter((c) => c.iss === app.userId && c.relays.some((r) => rs.includes(r)));
+  const out = await changeRelays(app, (list) => list.filter((x) => !rs.includes(x)), rs);
+  // review L2: revoke them at the dropped relays only (our devices are still in their allowlists). Other
   // relays keep honouring them, so friends who haven't picked up the new caps stay covered.
   // Best effort: the relay may be down.
   let revokedAtRemoved = 0;
+  let tried = 0;
   const pool = app.pool ?? (await app.connect({ allowNone: true }));
   for (const c of old) {
-    if ((await pool.revoke(c.capid, [r]).catch(() => [] as string[])).length > 0) revokedAtRemoved++;
+    for (const r of rs.filter((x) => c.relays.includes(x))) {
+      tried++;
+      if ((await pool.revoke(c.capid, [r]).catch(() => [] as string[])).length > 0) revokedAtRemoved++;
+    }
   }
-  if (revokedAtRemoved < old.length) app.warn(`couldn't revoke ${old.length - revokedAtRemoved} of your old caps at ${r}; they expire on their own`);
+  if (revokedAtRemoved < tried) app.warn(`couldn't revoke ${tried - revokedAtRemoved} of your old caps at ${rs.join(", ")}; they expire on their own`);
   return { ...out, revokedAtRemoved };
 }
 
@@ -483,13 +547,26 @@ export async function linkStart(app: App, opts: { keyholder?: boolean; relay?: s
   };
 }
 
+/** The identity a link code would make this device part of, shown before anything is kept (LinkJoin.wait). */
+export interface LinkIdentity {
+  userId: string;
+  address: string;
+  fingerprint: string;
+  /** This device would get the identity key. */
+  keyholder: boolean;
+}
+
 export interface LinkJoin {
   compareCode: string;
   did: string;
-  wait(): Promise<{ userId: string; address: string; did: string; keyholder: boolean }>;
+  /**
+   * Waits for the other device, then, with `confirm`, shows which identity this device would
+   * become and keeps nothing unless it says yes (a code from someone else makes this device theirs).
+   */
+  wait(confirm?: (who: LinkIdentity) => Promise<boolean>): Promise<{ userId: string; address: string; did: string; keyholder: boolean }>;
 }
 
-export async function linkJoin(app: App, code: string, opts: { label?: string; maxWaitMs?: number } = {}): Promise<LinkJoin> {
+export async function linkJoin(app: App, code: string, opts: { label?: string; maxWaitMs?: number; allowPrivateRelay?: boolean } = {}): Promise<LinkJoin> {
   if (await app.load(false)) throw new CliError("already_initialized", `${app.home} already holds an identity (${app.userId})`);
   let parsed: { secret: Uint8Array; relay: string };
   try {
@@ -498,12 +575,35 @@ export async function linkJoin(app: App, code: string, opts: { label?: string; m
     throw new CliError("usage", "that is not a link code (p2p-link:…@relay)");
   }
   const { secret, relay } = parsed;
+  // A link code someone else gave connects to its relay before anyone confirms anything: the same
+  // private-address rule as an invite code's relay, unless it is one of the person's own relays
+  // (P2P_DEFAULT_RELAYS or config.json: no identity here yet) or they opted in.
+  const allowPrivate = opts.allowPrivateRelay || app.env.P2P_ALLOW_PRIVATE_RELAY === "1";
+  let own: string[] = [];
+  try {
+    own = defaultRelays(app.env, app.file);
+  } catch {
+    // a broken config: no own relays
+  }
+  const guard = !allowPrivate && !isOwnRelay(relay, own);
+  if (guard && isPrivateRelayHost(new URL(relay).hostname)) {
+    throw new CliError("private_relay", privateRelayMessage("link code's relay", new URL(relay).hostname));
+  }
   const device = generateDeviceKeysV3("p2p:pending");
   const x = generateDeviceKeysV3("p2p:pending");
   const label = (opts.label ?? defaultLabel()).slice(0, 64);
   const req = createLinkRequest(secret, device, x.agreementPublicKey, label);
   const lid = linkId(secret);
-  const conn = await openLinkConnection(relay, app.transport, app.tun.connectTimeoutMs, app.progress);
+  let conn: Awaited<ReturnType<typeof openLinkConnection>>;
+  try {
+    conn = await openLinkConnection(relay, app.transport, app.tun.connectTimeoutMs, app.progress, guard ? { lookup: privateGuardLookup() } : {});
+  } catch (e) {
+    if ((e as Error).message?.includes(PRIVATE_RESOLVE_MARK)) {
+      const at = /\(([^()]+)\)\s*$/.exec((e as Error).message)?.[1];
+      throw new CliError("private_relay", privateRelayMessage("link code's relay", new URL(relay).hostname, at ? { detail: `it resolves to ${at}` } : {}));
+    }
+    throw e;
+  }
   try {
     await linkPut(conn, lid, "req", JSON.stringify(req));
   } catch (e) {
@@ -513,7 +613,7 @@ export async function linkJoin(app: App, code: string, opts: { label?: string; m
   return {
     compareCode: linkCompareCode(secret, device.did),
     did: device.did,
-    wait: async () => {
+    wait: async (confirm) => {
       const deadline = Date.now() + Math.min(LINK_TTL_SEC * 1000, opts.maxWaitMs ?? Infinity);
       let frame: string | undefined;
       try {
@@ -532,8 +632,21 @@ export async function linkJoin(app: App, code: string, opts: { label?: string; m
       }
       const opened = openLinkResponse(secret, device, x.agreementSecretKey, JSON.parse(frame) as Parameters<typeof openLinkResponse>[3]);
       const userId = opened.doc.iss;
+      // Nothing is kept before the person says this is their identity: a code from someone else
+      // would make this device theirs.
+      if (confirm) {
+        const who: LinkIdentity = { userId, address: displayAddress(userId, opened.doc.name), fingerprint: displayFingerprint(userId), keyholder: !!opened.ik };
+        if (!(await confirm(who))) {
+          throw new CliError(
+            "link_declined",
+            `not linked: nothing was kept on this device. The other device's identity (${who.address}) now lists a device that will never be used: if it is yours after all, remove it there with \`p2p devices revoke ${device.did}\``,
+          );
+        }
+      }
       const keys = newKeysDoc(userId, { ...device, userId }, opened.cert.jws, opened.ik);
       const self: SelfDoc = { name: opened.doc.name, relays: opened.doc.relays, createdAt: Date.now() };
+      renewPersonToken(app.home, keys.spk);
+      app.identityMadeHere = true;
       await app.state.put("keys", keys);
       await app.state.put("self", self);
       app.setKeys(keys, self);
@@ -592,6 +705,7 @@ export async function backupRestore(
     // review N-H1: nothing is committed unless a relay took the new version. The home was fresh
     // (checked above), and no relay can hold the new version (every publish was refused outright or
     // never reached a relay), so its state directories go; config.json stays.
+    forgetKeychainItem(app.home, app.keys?.did);
     await rm(join(app.home, "cli"), { recursive: true, force: true });
     await rm(join(app.home, "v3"), { recursive: true, force: true });
     throw e;
@@ -648,6 +762,8 @@ async function restoreInto(app: App, phrase: string, opts: { relays?: string[]; 
   if (found === 0) {
     const name = opts.name ?? defaultName();
     const doc = createIdentityDoc(ik, { ver: 1, prev: null, name, relays, devices: [device.did], keyholders: [device.did], by: device.did, certs: [cert] });
+    renewPersonToken(app.home, keys.spk);
+    app.identityMadeHere = true;
     await app.state.put("keys", keys);
     await app.state.put("self", { ...self, name });
     app.setKeys(keys, { ...self, name });
@@ -665,6 +781,8 @@ async function restoreInto(app: App, phrase: string, opts: { relays?: string[]; 
   // Strict: the head must be confirmed on the relays before building on it.
   const existing = await app.refreshIdentity(ik.userId, relays, { force: true, strict: true });
   if (!existing) throw new CliError("refresh_failed", "couldn't fit the relays' identity document");
+  renewPersonToken(app.home, keys.spk);
+  app.identityMadeHere = true;
   await app.state.put("keys", keys);
   await app.store.putDeviceCert({ userId: ik.userId, did: device.did, exp: verifyDeviceCertV3(cert).exp, jws: cert });
   await app.state.put("self", { ...self, name: existing.head.name, relays: existing.head.relays });

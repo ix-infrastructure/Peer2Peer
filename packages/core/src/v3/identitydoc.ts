@@ -22,7 +22,7 @@
 import { b64uDecode, b64uEncode } from "../encoding.js";
 import { assertStrongEd25519PublicKey } from "../crypto.js";
 import { signJws, verifyJws, MAX_JWS_BYTES } from "../jws.js";
-import { fail } from "../errors.js";
+import { fail, P2PError } from "../errors.js";
 import {
   asciiCompare,
   bytesField,
@@ -577,8 +577,54 @@ export interface StoredIdentityChain {
   iss: string;
   versions: string[];
   historyGap?: boolean;
+  /**
+   * The ver-1 geneses of counted history that pruning dropped (#74). The history stays anchored after its
+   * ver 1 is pruned, and a disconnected part rooted at one of them later is that pruned ancestry replayed (a
+   * stray), while a part rooted at any other genesis is a fork. Cleared by a jump or an unanchored
+   * replacement.
+   */
+  anchoredGenesis?: string[];
+  /** Written by pre-release builds of the #74 fix instead of anchoredGenesis: anchored, genesis unknown. */
+  anchoredAtV1?: boolean;
   /** Devices revoked on history this client jumped over (pre-release review R1): never allowed again. */
   denied?: string[];
+  /**
+   * The versions above the held head that an incomplete refresh verified but couldn't connect yet (#35),
+   * at most MAX_PENDING_HEADS. While any is newer than the held head, the view trusts only the devices and
+   * key holders every such one lists too. Cleared by the next complete refresh a majority of the listed
+   * relays answered; one issued in the future or past its `exp` is ignored.
+   */
+  pendingHeads?: string[];
+  /**
+   * The relays that sent each pending head (#78), by the head's jwsHash: local only, like walkAnchorRelays.
+   * The owner's strict refresh of its own identity won't build below a pending head a relay it couldn't hear
+   * from this time sent (App.ownPendingGuard in the CLI). Never trusted for anything else; a pending head
+   * stored without it (older builds) has no known sender.
+   */
+  pendingHeadRelays?: Record<string, string[]>;
+  /**
+   * #92: current versions at or below the held head that an incomplete refresh left out because they list less
+   * than the head and nothing connects them (a key holder's head stored first, the owner's revoking version
+   * below it, its parent gone from every relay), at most MAX_PENDING_HEADS. Like pending heads: while one is
+   * usable and not held, the view trusts only the devices and key holders it lists too; one issued in the future
+   * or past its `exp` is ignored, and the next complete refresh a majority of the listed relays answered clears
+   * them. A client never applies them to its own identity (getIdentityView `ignorePending`).
+   */
+  leftOut?: string[];
+  /**
+   * Where an incomplete refresh's chain walk stopped (#67), at most MAX_WALK_ANCHORS: signature-verified
+   * versions of this identity whose ancestors the walk hadn't reached yet. The next refresh starts its walk
+   * from them instead of from the tips, so a client further behind than one refresh can walk still catches
+   * up. Only where to ask next: never part of the view, never a pending head, and each is re-verified and
+   * chain-checked like any fetched version before it is placed.
+   */
+  walkAnchors?: string[];
+  /**
+   * The relays that sent each walk anchor (#67 re-review G2), by the anchor's jwsHash: local only, so the next
+   * refresh's walk takes its turns by relay with the anchors too (one relay's anchors can't take another's
+   * turns). Never trusted for anything else.
+   */
+  walkAnchorRelays?: Record<string, string[]>;
   /**
    * Obsolete (pre-release review S3: demotion isn't revocation). Ignored when read,
    * never written.
@@ -588,30 +634,221 @@ export interface StoredIdentityChain {
 
 /** Upper bound on versions kept per identity; the oldest non-tips go first. */
 export const MAX_CHAIN_VERSIONS = 1024;
+/**
+ * Upper bound on pending heads kept per identity (#35). Only the ones that narrow are kept (see
+ * notePending), at most one per device or key holder left out, so this is a safety bound, not a working cap.
+ */
+export const MAX_PENDING_HEADS = 64;
+/** Upper bound on walk anchors kept per identity (#67); the lowest `ver`s are kept, the closest to the held head. */
+export const MAX_WALK_ANCHORS = 16;
+/** #79 re-review: a refresh keeps an unconnected same-ver tip beside the head only while fewer tips than this are held. */
+export const MAX_SIDE_ROOTS = 8;
+
+/** A pending head counts only while issued (not in the future) and not past its `exp` (#35); also #79's current root. */
+export function pendingUsable(d: { iat: number; exp: number }, opts: TimeOptions): boolean {
+  const now = opts.now ?? nowSec();
+  return d.iat <= now + (opts.skewSec ?? DEFAULT_SKEW_SEC) && now < d.exp;
+}
+
+/** The stored pending heads still usable at `now` (cheap: decoded, not verified), for keying a cached view. */
+export function usablePendingHeads(s: StoredIdentityChain, opts: TimeOptions = {}): string[] {
+  return (s.pendingHeads ?? []).filter((j) => {
+    try {
+      return pendingUsable(peekIdentityDoc(j), opts);
+    } catch {
+      return true; // malformed: kept, so fromStored fails on it as on any corrupt stored version
+    }
+  });
+}
+
+/**
+ * The dids `v` revoked relative to its parent(s) found by `get`, as revokedAlong counts one step: a non-merge
+ * version revokes what its parent listed and it doesn't; a merge only what both parents listed (S2). Nothing
+ * when a parent isn't found.
+ */
+function revokedStep(v: VerifiedIdentityDoc, get: (hash: string) => VerifiedIdentityDoc | undefined): string[] {
+  const p = v.prev ? get(v.prev) : undefined;
+  if (!p) return [];
+  const o = v.merge !== undefined ? get(v.merge) : undefined;
+  if (v.merge !== undefined && !o) return [];
+  return p.devices.filter((d) => !v.devices.includes(d) && (!o || o.devices.includes(d)));
+}
+
+/**
+ * #92 (follow-up from #79's review): revokedStep, but only across a link that is valid by the chain rules. A
+ * version dropped because its link to its parent is broken revoked nothing relative to that parent: a key holder
+ * can't get a device denied for good by naming a genuine version as the parent of a malformed child.
+ */
+function validRevokedStep(v: VerifiedIdentityDoc, get: (hash: string) => VerifiedIdentityDoc | undefined): string[] {
+  const p = v.prev ? get(v.prev) : undefined;
+  if (!p) return [];
+  const o = v.merge !== undefined ? get(v.merge) : undefined;
+  if (v.merge !== undefined && !o) return [];
+  try {
+    checkLink(p, v, o);
+  } catch (e) {
+    if (!(e instanceof P2PError)) throw e;
+    return [];
+  }
+  return revokedStep(v, get);
+}
+
+/** The devices every tip lists (not denied) and the key holders every tip lists: what a new tip could narrow. */
+function sharedByTips(tips: readonly VerifiedIdentityDoc[], denied: ReadonlySet<string>): { devices: string[]; keyholders: string[] } {
+  if (tips.length === 0) return { devices: [], keyholders: [] };
+  return {
+    devices: tips[0].devices.filter((d) => !denied.has(d) && tips.every((t) => t.devices.includes(d))),
+    keyholders: tips[0].keyholders.filter((d) => tips.every((t) => t.keyholders.includes(d))),
+  };
+}
+
+/** Whether `d` leaves out a device or key holder `shared` holds (it would narrow the view as a tip or a cap). */
+function narrows(d: Pick<VerifiedIdentityDoc, "devices" | "keyholders">, shared: { devices: string[]; keyholders: string[] }): boolean {
+  return shared.devices.some((x) => !d.devices.includes(x)) || shared.keyholders.some((x) => !d.keyholders.includes(x));
+}
+
+/** At most this many relays are kept per pending head or walk anchor (local data; a document lists at most a few). */
+const MAX_SENDERS = 16;
+
+/** The relays a stored record names, kept only if they are strings (local data, read defensively). */
+function sendersOf(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((r): r is string => typeof r === "string").slice(0, MAX_SENDERS) : [];
+}
+
+/**
+ * The stored pending heads still usable at `now` that are versions of this identity (signature-verified,
+ * `iss` = H(ik)), each with the relays that sent it (#78; none when stored by an older build). The owner's
+ * strict refresh reads these: its own view ignores pending heads (re-review N1).
+ */
+export function pendingHeadSenders(s: StoredIdentityChain, opts: TimeOptions = {}): { ver: number; hash: string; relays: string[] }[] {
+  const out: { ver: number; hash: string; relays: string[] }[] = [];
+  for (const j of s.pendingHeads ?? []) {
+    try {
+      const d = verifyIdentityDocSignature(j);
+      if (d.iss !== s.iss || !pendingUsable(d, opts)) continue;
+      out.push({ ver: d.ver, hash: d.hash, relays: sendersOf(s.pendingHeadRelays?.[d.hash]) });
+    } catch (e) {
+      if (!(e instanceof P2PError)) throw e;
+    }
+  }
+  return out;
+}
+
+/** The held versions, counting mutations (strays() is memoised per mutation, #74). */
+class VersionMap extends Map<string, VerifiedIdentityDoc> {
+  rev = 0;
+  override set(k: string, v: VerifiedIdentityDoc): this {
+    this.rev++;
+    return super.set(k, v);
+  }
+  override delete(k: string): boolean {
+    this.rev++;
+    return super.delete(k);
+  }
+  override clear(): void {
+    this.rev++;
+    super.clear();
+  }
+}
 
 export class IdentityChain {
-  private readonly versions = new Map<string, VerifiedIdentityDoc>();
+  private readonly versions = new VersionMap();
   private gap = false;
+  /** See StoredIdentityChain.anchoredGenesis (#74). */
+  private anchoredGenesis = new Set<string>();
+  /** See StoredIdentityChain.anchoredAtV1: anchored, but which genesis isn't known. */
+  private legacyAnchored = false;
+  /** Bumped whenever anchoredGenesis or legacyAnchored changes (part of the strays memo's key). */
+  private anchorRev = 0;
+  private strayMemo?: { rev: number; anchorRev: number; strays: Set<string> };
+  /** #79: held versions by the hash they name as prev or merge, memoised per mutation. */
+  private childMemo?: { rev: number; children: Map<string, VerifiedIdentityDoc[]> };
   /** Revocation denylist carried across jumps (R1). */
   private denied = new Set<string>();
+  /** Verified newer versions that don't connect yet (#35, see notePending). */
+  private pending: VerifiedIdentityDoc[] = [];
+  /** Which relays sent each pending head (#78). */
+  private pendingFrom = new Map<string, string[]>();
+  /** Current versions an incomplete refresh left out at or below the head (#92, see noteLeftOut). */
+  private left: VerifiedIdentityDoc[] = [];
+  /** Where the last incomplete refresh's walk stopped (#67, see setWalkAnchors). */
+  private anchors: VerifiedIdentityDoc[] = [];
+  /** Which relays sent each anchor (#67 re-review G2). */
+  private anchorFrom = new Map<string, string[]>();
 
   constructor(readonly iss: string) {}
 
-  /** Rebuilds from storage, re-verifying every link. */
-  static fromStored(s: StoredIdentityChain): IdentityChain {
+  /**
+   * Rebuilds from storage, re-verifying every link. `opts` (default: the wall clock) only decides which
+   * pending heads are still usable (#35).
+   */
+  static fromStored(s: StoredIdentityChain, opts: TimeOptions = {}): IdentityChain {
     const c = new IdentityChain(s.iss);
     const docs = s.versions.map((j) => verifyIdentityDocSignature(j)).sort((a, b) => a.ver - b.ver);
     c.gap = s.historyGap ?? false;
+    c.anchoredGenesis = new Set(s.anchoredGenesis ?? []);
+    c.legacyAnchored = s.anchoredAtV1 === true;
     c.denied = new Set(s.denied ?? []);
+    for (const j of s.pendingHeads ?? []) {
+      const p = verifyIdentityDocSignature(j);
+      // iss is H(ik), checked with the signature: the same iss is the same ik.
+      if (p.iss !== s.iss) fail("issuer-mismatch", "stored pending head of another identity");
+      if (pendingUsable(p, opts)) {
+        c.pending.push(p);
+        const from = sendersOf(s.pendingHeadRelays?.[p.hash]);
+        if (from.length > 0) c.pendingFrom.set(p.hash, from);
+      }
+    }
+    for (const j of s.leftOut ?? []) {
+      const p = verifyIdentityDocSignature(j);
+      if (p.iss !== s.iss) fail("issuer-mismatch", "stored left-out version of another identity");
+      if (pendingUsable(p, opts)) c.left.push(p);
+    }
+    for (const j of s.walkAnchors ?? []) {
+      const a = verifyIdentityDocSignature(j);
+      if (a.iss !== s.iss) fail("issuer-mismatch", "stored walk anchor of another identity");
+      c.anchors.push(a);
+      if (Array.isArray(s.walkAnchorRelays?.[a.hash])) c.anchorFrom.set(a.hash, sendersOf(s.walkAnchorRelays?.[a.hash]));
+    }
     // Roots (versions whose parents aren't stored, after a gap jump or pruning) are trusted as stored.
+    // #79 re-review: a stored version whose link to its stored parent breaks the chain rules (a store written
+    // before add() checked versions placed ahead of their parent) is dropped with what was placed on it, as
+    // add() now does, instead of making every load fail.
+    // What each dropped version revoked relative to its stored parent(s) is denied, so dropping only narrows.
+    // #92: only for a version dropped for no-return (its link valid) and what was placed on it. A version whose
+    // link to its parent is broken, and everything placed on it, is off valid history: it revoked nothing.
+    const dropped = new Set<string>();
+    const offChain = new Set<string>();
+    const stored = new Map(docs.map((d) => [d.hash, d]));
+    const drop = (d: VerifiedIdentityDoc, broken = false) => {
+      dropped.add(d.hash);
+      if (broken) offChain.add(d.hash);
+      else for (const x of validRevokedStep(d, (h) => stored.get(h))) c.denied.add(x);
+    };
     for (const d of docs) {
       if (d.iss !== s.iss) fail("issuer-mismatch", "stored version of another identity");
+      if ((d.prev !== null && dropped.has(d.prev)) || (d.merge !== undefined && dropped.has(d.merge))) {
+        drop(d, (d.prev !== null && offChain.has(d.prev)) || (d.merge !== undefined && offChain.has(d.merge)));
+        continue;
+      }
       const parentsHeld = (d.prev === null || c.versions.has(d.prev)) && (d.merge === undefined || c.versions.has(d.merge));
       if (parentsHeld && d.ver > 1) {
         // Signatures were checked above: only the link rules run here.
         const parent = c.versions.get(d.prev!)!;
-        checkLink(parent, d, d.merge !== undefined ? c.versions.get(d.merge) : undefined);
-        if (d.merge === undefined) c.checkNoReturn(d, parent);
+        try {
+          checkLink(parent, d, d.merge !== undefined ? c.versions.get(d.merge) : undefined);
+        } catch (e) {
+          if (!(e instanceof P2PError)) throw e;
+          drop(d, true);
+          continue;
+        }
+        try {
+          if (d.merge === undefined) c.checkNoReturn(d, parent);
+        } catch (e) {
+          if (!(e instanceof P2PError)) throw e;
+          drop(d);
+          continue;
+        }
         c.versions.set(d.hash, d);
       } else c.versions.set(d.hash, d);
     }
@@ -623,8 +860,209 @@ export class IdentityChain {
       iss: this.iss,
       versions: [...this.versions.values()].map((d) => d.jws),
       ...(this.gap ? { historyGap: true } : {}),
+      ...(this.anchoredGenesis.size > 0 ? { anchoredGenesis: [...this.anchoredGenesis] } : {}),
+      ...(this.legacyAnchored ? { anchoredAtV1: true } : {}),
       ...(this.denied.size > 0 ? { denied: [...this.denied] } : {}),
+      // Each dropped once the held head reaches its ver.
+      ...(this.pendingCap().length > 0 ? { pendingHeads: this.pendingCap().map((d) => d.jws) } : {}),
+      ...(this.pendingCap().some((d) => this.pendingFrom.has(d.hash))
+        ? { pendingHeadRelays: Object.fromEntries(this.pendingCap().filter((d) => this.pendingFrom.has(d.hash)).map((d) => [d.hash, [...this.pendingFrom.get(d.hash)!]])) }
+        : {}),
+      ...(this.leftOutCap().length > 0 ? { leftOut: this.leftOutCap().map((d) => d.jws) } : {}),
+      ...(this.walkAnchors().length > 0 ? { walkAnchors: this.walkAnchors().map((d) => d.jws) } : {}),
+      ...(this.walkAnchors().some((d) => this.anchorFrom.has(d.hash))
+        ? { walkAnchorRelays: Object.fromEntries(this.walkAnchors().filter((d) => this.anchorFrom.has(d.hash)).map((d) => [d.hash, [...this.anchorFrom.get(d.hash)!]])) }
+        : {}),
     };
+  }
+
+  /** The relays that sent a walk anchor (#67 re-review G2); empty when unknown. */
+  walkAnchorRelays(hash: string): string[] {
+    return [...(this.anchorFrom.get(hash) ?? [])];
+  }
+
+  /** The walk anchors still useful (#67): those not held yet. */
+  walkAnchors(): VerifiedIdentityDoc[] {
+    if (this.anchors.length === 0 || this.versions.size === 0) return [];
+    return this.anchors.filter((d) => !this.versions.has(d.hash));
+  }
+
+  /**
+   * Replaces the walk anchors (#67) with `docs`, signature-verified versions of this identity an incomplete
+   * refresh's walk reached but couldn't connect yet, keeping the MAX_WALK_ANCHORS lowest `ver`s (the ones the
+   * walk needs next). They only say where the next walk starts; they never enter the view. Returns whether
+   * anything changed.
+   */
+  setWalkAnchors(docs: readonly VerifiedIdentityDoc[], from: (hash: string) => readonly string[] = () => []): boolean {
+    const before = this.walkAnchors().map((d) => `${d.hash}:${(this.anchorFrom.get(d.hash) ?? []).join(",")}`);
+    const byHash = new Map<string, VerifiedIdentityDoc>();
+    for (const d of docs) {
+      if (d.iss !== this.iss) fail("issuer-mismatch", `document of ${d.iss}, chain of ${this.iss}`);
+      byHash.set(d.hash, d);
+    }
+    this.anchors = [...byHash.values()].sort((a, b) => a.ver - b.ver || asciiCompare(a.hash, b.hash)).slice(0, MAX_WALK_ANCHORS);
+    this.anchorFrom = new Map(this.anchors.map((d) => [d.hash, [...from(d.hash)]] as [string, string[]]).filter(([, r]) => r.length > 0));
+    const after = this.walkAnchors().map((d) => `${d.hash}:${(this.anchorFrom.get(d.hash) ?? []).join(",")}`);
+    return after.length !== before.length || after.some((h, i) => h !== before[i]);
+  }
+
+  /**
+   * Records `docs`, signature-verified versions of this identity newer than the held head that don't connect
+   * to the held history yet (an incomplete refresh, #35), beside those already pending. While any is newer
+   * than the held head, the view trusts only the devices and key holders every such one lists too (each tip
+   * above the head, so a fork branch's revocation counts as well), so versions committed on the way there
+   * can't trust a device or key one of them already removed.
+   *  - Narrowing only, and never the permanent denylist: a device one of them leaves out may be one a merge
+   *    dropped and a later version re-adds (S2); a revocation along held history is enforced by the chain
+   *    rules once connected.
+   *  - Temporary: each is dropped once the held head reaches its `ver`, all are dropped by the next complete
+   *    refresh a majority of the held view's relays answered (clearPending), and one issued in the future or past
+   *    its `exp` is ignored. So a version only the identity key could sign but no relay serves any more can't
+   *    narrow the view for good. A client never applies them to its own identity (re-review N1).
+   *  - Only the ones that narrow are kept, and none that narrows is evicted (re-review N3/R3): walking the
+   *    candidates highest `ver` first, one is kept if it leaves out a device or key holder that no kept,
+   *    higher-`ver` one lasting at least as long (`exp`) already leaves out (the highest is always kept).
+   *    Any other is redundant for good: what it leaves out stays left out by a higher-`ver` one that is
+   *    dropped no sooner, by the head reaching it or by expiry (re-review E1). So however many
+   *    versions a relay sends, another branch's revoking tip stays. At most one per device or key holder
+   *    left out; MAX_PENDING_HEADS is a safety bound. Returns whether it changed anything.
+   *  - #78: `from` names the relays that sent each one (local only, added to those already recorded). A
+   *    candidate is redundant only if every relay that sent it also sent a kept, higher-`ver` one, so each
+   *    relay's highest stays (one more per relay at most): another relay's higher version can't push out the
+   *    one an honest relay sent, which the owner's strict refresh won't build below (App.ownPendingGuard).
+   */
+  notePending(docs: readonly VerifiedIdentityDoc[], opts: TimeOptions = {}, from: (hash: string) => readonly string[] = () => []): boolean {
+    if (this.versions.size === 0) return false;
+    const headVer = this.tips()[0].ver;
+    const before = this.pendingCap().map((d) => `${d.hash}:${(this.pendingFrom.get(d.hash) ?? []).join(",")}`);
+    const byHash = new Map(this.pendingCap().map((d) => [d.hash, d]));
+    const senders = new Map([...this.pendingFrom].filter(([h]) => byHash.has(h)).map(([h, r]) => [h, new Set(r)]));
+    for (const d of docs) {
+      if (d.iss !== this.iss) fail("issuer-mismatch", `document of ${d.iss}, chain of ${this.iss}`);
+      if (d.ver > headVer && pendingUsable(d, opts)) {
+        byHash.set(d.hash, d);
+        for (const r of from(d.hash)) (senders.get(d.hash) ?? senders.set(d.hash, new Set()).get(d.hash)!).add(r);
+      }
+    }
+    // Everything any held version or candidate lists: what a candidate "leaves out" is measured against it.
+    // (Anything outside it is left out by the highest candidate too, which is always kept.)
+    const universe = new Set<string>();
+    for (const d of [...this.versions.values(), ...byHash.values()]) {
+      for (const x of d.devices) universe.add(`d:${x}`);
+      for (const x of d.keyholders) universe.add(`k:${x}`);
+    }
+    // What each kept head leaves out, with the latest `exp` among the kept heads leaving it out: a higher
+    // head covers a candidate only while it lasts at least as long (expiry isn't ver-ordered; re-review E1).
+    const covered = new Map<string, number>();
+    const keptFrom = new Set<string>();
+    const kept: VerifiedIdentityDoc[] = [];
+    for (const d of [...byHash.values()].sort((a, b) => b.ver - a.ver || asciiCompare(b.hash, a.hash))) {
+      const lists = new Set([...d.devices.map((x) => `d:${x}`), ...d.keyholders.map((x) => `k:${x}`)]);
+      const leaves = [...universe].filter((x) => !lists.has(x));
+      const sent = [...(senders.get(d.hash) ?? [])];
+      if (kept.length > 0 && leaves.every((x) => (covered.get(x) ?? -Infinity) >= d.exp) && sent.every((r) => keptFrom.has(r))) continue;
+      kept.push(d);
+      for (const x of leaves) covered.set(x, Math.max(covered.get(x) ?? -Infinity, d.exp));
+      for (const r of sent) keptFrom.add(r);
+    }
+    // The safety cap (#78 review): each relay's highest kept head is reserved first, so many versions from
+    // one sender (an identity-key holder's) can't evict the record of what another relay sent.
+    const reserved = new Set<string>();
+    const claimed = new Set<string>();
+    for (const d of kept) {
+      for (const r of senders.get(d.hash) ?? []) {
+        if (claimed.has(r)) continue;
+        claimed.add(r);
+        reserved.add(d.hash);
+      }
+    }
+    const capped = new Set([...kept.filter((d) => reserved.has(d.hash)), ...kept.filter((d) => !reserved.has(d.hash))].slice(0, MAX_PENDING_HEADS).map((d) => d.hash));
+    this.pending = kept.filter((d) => capped.has(d.hash));
+    this.pendingFrom = new Map(
+      this.pending.map((d) => [d.hash, [...(senders.get(d.hash) ?? [])].slice(0, MAX_SENDERS)] as [string, string[]]).filter(([, r]) => r.length > 0),
+    );
+    const after = this.pending.map((d) => `${d.hash}:${(this.pendingFrom.get(d.hash) ?? []).join(",")}`);
+    return after.length !== before.length || after.some((h) => !before.includes(h));
+  }
+
+  /**
+   * Drops the pending heads (a complete refresh, #35). Returns whether it changed anything.
+   * #78: `keepSentBy` (the owner's own identity only, whose view never uses pending heads): a pending head
+   * one of these relays (the ones that didn't answer this refresh) sent is kept, with only those senders, so
+   * the owner's strict refresh still won't build below it while that relay stays silent.
+   */
+  clearPending(opts: { keepSentBy?: readonly string[] } = {}): boolean {
+    const before = this.pendingCap().map((d) => `${d.hash}:${(this.pendingFrom.get(d.hash) ?? []).join(",")}`);
+    // #92: the left-out versions too (a complete refresh left nothing out).
+    const hadLeft = this.leftOutCap().length > 0;
+    this.left = [];
+    const keep = new Set(opts.keepSentBy ?? []);
+    const from = new Map<string, string[]>();
+    for (const d of this.pendingCap()) {
+      const silent = (this.pendingFrom.get(d.hash) ?? []).filter((r) => keep.has(r));
+      if (silent.length > 0) from.set(d.hash, silent);
+    }
+    this.pending = this.pendingCap().filter((d) => from.has(d.hash));
+    this.pendingFrom = from;
+    const after = this.pending.map((d) => `${d.hash}:${(this.pendingFrom.get(d.hash) ?? []).join(",")}`);
+    return hadLeft || after.length !== before.length || after.some((h) => !before.includes(h));
+  }
+
+  /**
+   * #92: records `docs`, current versions at or below the held head that an incomplete refresh left out because
+   * each lists less than the head and nothing connects it (RefreshedView.incomplete with a version held back),
+   * beside those already recorded. While one is recorded and not held, the view trusts only what it lists too,
+   * as pending heads narrow above the head: so a key holder's head stored first doesn't keep a device trusted
+   * that the owner's version below it revoked, when the relays no longer hold that version's parent (which would
+   * place it as a fork, addForkRoot).
+   *  - Narrowing only, never the denylist (what the left-out version revoked isn't known without its parent).
+   *  - Temporary: one past its `exp` (or issued in the future) is ignored, one placed in the chain no longer
+   *    counts, and the next complete refresh a majority of the listed relays answered clears them (clearPending).
+   *  - Only the ones that narrow are kept, and none that narrows is evicted for one that doesn't: a candidate is
+   *    redundant when everything it leaves out is already left out by a kept one lasting at least as long, so a
+   *    key holder's many versions listing the device can't push out the owner's one leaving it out. At most
+   *    MAX_PENDING_HEADS. Returns whether anything changed.
+   */
+  noteLeftOut(docs: readonly VerifiedIdentityDoc[], opts: TimeOptions = {}): boolean {
+    if (this.versions.size === 0) return false;
+    const before = this.leftOutCap().map((d) => d.hash);
+    const byHash = new Map(this.leftOutCap().map((d) => [d.hash, d]));
+    for (const d of docs) {
+      if (d.iss !== this.iss) fail("issuer-mismatch", `document of ${d.iss}, chain of ${this.iss}`);
+      if (!this.versions.has(d.hash) && pendingUsable(d, opts)) byHash.set(d.hash, d);
+    }
+    const universe = new Set<string>();
+    for (const t of this.tips()) {
+      for (const x of t.devices) universe.add(`d:${x}`);
+      for (const x of t.keyholders) universe.add(`k:${x}`);
+    }
+    const covered = new Map<string, number>();
+    const kept: VerifiedIdentityDoc[] = [];
+    // The longest-lasting first (tie: higher ver, then hash), so a kept one covers those it outlasts.
+    for (const d of [...byHash.values()].sort((a, b) => b.exp - a.exp || b.ver - a.ver || asciiCompare(b.hash, a.hash))) {
+      const lists = new Set([...d.devices.map((x) => `d:${x}`), ...d.keyholders.map((x) => `k:${x}`)]);
+      const leaves = [...universe].filter((x) => !lists.has(x));
+      if (leaves.length === 0 || leaves.every((x) => (covered.get(x) ?? -Infinity) >= d.exp)) continue;
+      kept.push(d);
+      for (const x of leaves) covered.set(x, Math.max(covered.get(x) ?? -Infinity, d.exp));
+      if (kept.length >= MAX_PENDING_HEADS) break;
+    }
+    this.left = kept;
+    const after = this.leftOutCap().map((d) => d.hash);
+    return after.length !== before.length || after.some((h) => !before.includes(h));
+  }
+
+  /** The recorded left-out versions not held (#92). */
+  private leftOutCap(): VerifiedIdentityDoc[] {
+    if (this.left.length === 0 || this.versions.size === 0) return [];
+    return this.left.filter((d) => !this.versions.has(d.hash));
+  }
+
+  /** The pending heads still newer than the held head (#35). */
+  private pendingCap(): VerifiedIdentityDoc[] {
+    if (this.pending.length === 0 || this.versions.size === 0) return [];
+    const headVer = this.tips()[0].ver;
+    return this.pending.filter((d) => d.ver > headVer);
   }
 
   get size(): number {
@@ -649,10 +1087,72 @@ export class IdentityChain {
     return false;
   }
 
-  /** True when some held version is a ver-1 genesis: the history is anchored. */
+  /**
+   * True when the history is anchored: some counted held version is a ver-1 genesis, or the head's history
+   * reached one before pruning dropped it (anchoredGenesis, #74), so a pruned history isn't replaceable (L5)
+   * or jumped over automatically either.
+   */
   get anchored(): boolean {
-    for (const v of this.versions.values()) if (v.prev === null) return true;
+    if (this.anchoredGenesis.size > 0 || this.legacyAnchored) return true;
+    const strays = this.strays();
+    for (const v of this.versions.values()) if (v.prev === null && !strays.has(v.hash)) return true;
     return false;
+  }
+
+  /**
+   * #74: held versions that don't count (yet). While the head's connected history holds no ver 1, a part
+   * rooted at a genesis that doesn't connect to it and lies wholly below its lowest `ver` is a stray when
+   * the history was never anchored, or when every genesis it holds is one pruning dropped from counted
+   * history (anchoredGenesis): anyone can replay an identity's public old versions, so it is history, not a
+   * fork. A part rooted at any other genesis, on history that was anchored, is a genuine second-genesis fork
+   * and counts. A stray is kept (it counts once the versions in between connect it), but it isn't a tip, it
+   * isn't intersected into the allowlist, and it doesn't anchor the history. What it signed still applies
+   * (view): the devices revoked along it stay out, and a rotation it carries is shown. A part reaching the
+   * head's lowest `ver` or above, any part without a genesis, and everything while the head's history holds
+   * a genesis count as before. This also heals stores that kept such a replay as a fork tip.
+   */
+  private strays(): Set<string> {
+    const m = this.strayMemo;
+    if (m && m.rev === this.versions.rev && m.anchorRev === this.anchorRev) return m.strays;
+    const out = new Set<string>();
+    // Anchored with the genesis unknown (a pre-release store): every part counts, as before.
+    if (!this.legacyAnchored && this.versions.size > 1 && [...this.versions.values()].some((v) => v.prev === null)) {
+      // Connected parts by the prev/merge links between held versions.
+      const up = new Map<string, string>();
+      const find = (h: string): string => {
+        let r = h;
+        while (up.get(r) !== r) r = up.get(r)!;
+        for (let x = h; x !== r; ) {
+          const n = up.get(x)!;
+          up.set(x, r);
+          x = n;
+        }
+        return r;
+      };
+      for (const h of this.versions.keys()) up.set(h, h);
+      for (const v of this.versions.values()) for (const p of [v.prev, v.merge]) if (p && this.versions.has(p)) up.set(find(v.hash), find(p));
+      const parts = new Map<string, { geneses: string[]; lo: number; hi: number; hashes: string[] }>();
+      for (const v of this.versions.values()) {
+        const r = find(v.hash);
+        const x = parts.get(r) ?? { geneses: [], lo: Infinity, hi: -Infinity, hashes: [] };
+        if (v.prev === null) x.geneses.push(v.hash);
+        x.lo = Math.min(x.lo, v.ver);
+        x.hi = Math.max(x.hi, v.ver);
+        x.hashes.push(v.hash);
+        parts.set(r, x);
+      }
+      const head = parts.get(find(this.rawTips()[0].hash))!;
+      if (head.geneses.length === 0) {
+        const pruned = this.anchoredGenesis;
+        for (const x of parts.values()) {
+          if (x === head || x.geneses.length === 0 || x.hi >= head.lo) continue;
+          if (pruned.size > 0 && !x.geneses.every((g) => pruned.has(g))) continue; // another genesis: a fork
+          for (const h of x.hashes) out.add(h);
+        }
+      }
+    }
+    this.strayMemo = { rev: this.versions.rev, anchorRev: this.anchorRev, strays: out };
+    return out;
   }
 
   /**
@@ -663,8 +1163,17 @@ export class IdentityChain {
    * history is unanchored, a version from the same ik with a higher ver than
    * everything held that doesn't chain replaces it outright (L5). Otherwise
    * a missing parent is reported as the gap to fill first.
+   *
+   * `replace: false` turns the L5 replacement off: such a version is reported as a gap too. A refresh places
+   * with it off (#79), so a higher branch fetched in the same refresh can't silently drop a version the relays
+   * also served before its ancestry (and so what it revoked) is known; the refresh decides at the end.
+   *
+   * While the history is unanchored, a version that a held root names as its parent (prev or merge) is
+   * accepted below it even though its own parent isn't held (#79): it is that root's genuine parent (bound by
+   * hash, and the link rules are checked), so what the root revoked becomes known, and a branch forking off it
+   * connects. Relays keep old versions only for a while, so a walk often can't reach version 1.
    */
-  add(jws: string, opts: TimeOptions = {}): ChainAddResult {
+  add(jws: string, opts: TimeOptions & { replace?: boolean; asRoot?: boolean } = {}): ChainAddResult {
     const peek = peekIdentityDoc(jws);
     if (peek.iss !== this.iss) fail("issuer-mismatch", `document of ${peek.iss}, chain of ${this.iss}`);
     const known = this.versions.get(peek.hash);
@@ -673,8 +1182,12 @@ export class IdentityChain {
     if (peek.prev === null) {
       const doc = verifyIdentityDocLink(undefined, jws, opts);
       if (held && held.ik !== doc.ik) fail("issuer-mismatch", "a different ik for this userId");
-      // A second genesis is a fork at ver 1: keep it.
-      this.put(doc);
+      // The genesis pruning dropped from counted history (anchoredGenesis) is known history: not stored again,
+      // so a replay of the pruned ancestry can't reconnect to an old fork tip and make it a stray (#76).
+      if (this.anchoredGenesis.has(doc.hash)) return { status: "duplicate", doc };
+      // A second genesis is a fork at ver 1: keep it. Below unanchored history it is kept but not counted
+      // until it connects (strays, #74): anyone can replay the public ver 1.
+      this.placeOver(doc);
       return { status: "accepted", doc };
     }
     if (!held) {
@@ -684,7 +1197,26 @@ export class IdentityChain {
     }
     const missing = !this.versions.has(peek.prev) ? peek.prev : peek.merge !== undefined && !this.versions.has(peek.merge) ? peek.merge : undefined;
     if (missing !== undefined) {
-      if (!this.anchored && peek.ver > this.view().head.ver) {
+      const below = this.extendDown(peek.hash, jws, opts);
+      if (below) return below;
+      // #79 re-review (refresh only): on unanchored history, a version at the head's own `ver` that doesn't connect
+      // is kept as another unanchored root, a tip beside the head (a fork: only the identity key signs one).
+      // Only a current version, and at most MAX_SIDE_ROOTS tips held: a key holder can't grow the chain this way.
+      // (Counted: current tips, strays aside, so tips that expired make room again.)
+      // #92 (follow-up from #79's review): past the cap, one that leaves out a device or key holder every tip
+      // lists is still kept, so a key holder filling the slots with forks keeping a device can't keep the owner's
+      // same-ver tip revoking it out. Each such tip only narrows the view (at most once per device or key holder
+      // the tips share), so this still can't grow the chain without bound.
+      if (opts.asRoot === true && !this.anchored && peek.ver === this.view().head.ver) {
+        const doc = verifyIdentityDoc(jws, opts);
+        if (doc.ik !== held.ik) fail("issuer-mismatch", "a different ik for this userId");
+        const tips = this.tips();
+        if (pendingUsable(doc, opts) && (tips.filter((t) => pendingUsable(t, opts)).length < MAX_SIDE_ROOTS || narrows(doc, sharedByTips(tips, this.denied)))) {
+          this.placeOver(doc);
+          return { status: "accepted", doc, unanchored: true };
+        }
+      }
+      if (opts.replace !== false && !this.anchored && peek.ver > this.view().head.ver) {
         const doc = verifyIdentityDoc(jws, opts);
         if (doc.ik !== held.ik) fail("issuer-mismatch", "a different ik for this userId");
         // Like a jump, the replacement keeps what the dropped history revoked (R1).
@@ -699,8 +1231,196 @@ export class IdentityChain {
     const doc = verifyIdentityDoc(jws, opts);
     checkLink(parent, doc, other);
     if (doc.merge === undefined) this.checkNoReturn(doc, parent);
-    this.put(doc);
+    this.placeOver(doc);
     return { status: "accepted", doc };
+  }
+
+  /**
+   * #92: on unanchored history, places `jws`, a current version below the held head whose parent isn't held, as
+   * another unanchored root (a tip beside the head: a fork), with its parents from `below` placed under it (as
+   * extendDown places a root's parents), when that proves it is a fork: along the line from `jws` down through
+   * `below` (signature-verified versions of this identity; each link checked by the chain rules), a device every
+   * held tip lists (not denied) was revoked.
+   * A revoked did never returns and a merge never adds one, so no held tip descends from `jws`: it isn't an
+   * old version of the head's own line (an honest relay's stale tip never qualifies), and the view intersecting
+   * it is what it would be had the two connected. That is a key holder's branch stored first (head v8' keeping a
+   * device) against the owner's later revoking version (v4) whose ancestry the relays kept only from v2 or v3 up.
+   * Placed like a side root, but past MAX_SIDE_ROOTS too: it always narrows (it leaves out the revoked device),
+   * at most once per device the tips share. Returns whether it was placed; nothing changes otherwise (a broken
+   * link, a re-listed revoked device, nothing revoked that every tip lists, the history anchored, at the cap).
+   */
+  addForkRoot(jws: string, below: readonly VerifiedIdentityDoc[], opts: TimeOptions = {}): boolean {
+    const held = this.anyHeld();
+    if (!held || this.anchored || below.length === 0 || this.versions.size + 1 + below.length > MAX_CHAIN_VERSIONS) return false;
+    const doc = verifyIdentityDoc(jws, opts);
+    if (doc.iss !== this.iss) fail("issuer-mismatch", `document of ${doc.iss}, chain of ${this.iss}`);
+    if (doc.ik !== held.ik) fail("issuer-mismatch", "a different ik for this userId");
+    const tips = this.tips();
+    if (this.versions.has(doc.hash) || !pendingUsable(doc, opts) || doc.ver >= tips[0].ver) return false;
+    // Its parent held: an ordinary add (or a refusal), not a root.
+    if (doc.prev === null || this.versions.has(doc.prev)) return false;
+    const supplied = new Map<string, VerifiedIdentityDoc>();
+    for (const d of below) {
+      if (d.iss !== this.iss || d.ik !== held.ik) fail("issuer-mismatch", "a different identity's version below a root");
+      supplied.set(d.hash, d);
+    }
+    const get = (h: string) => supplied.get(h) ?? this.versions.get(h);
+    // The line down from `doc` along prev through the supplied versions, each link checked (a merge's other
+    // parent supplied or held; the line stops where it isn't).
+    const line: VerifiedIdentityDoc[] = [doc];
+    for (let c = doc; line.length <= supplied.size; ) {
+      const p = c.prev ? supplied.get(c.prev) : undefined;
+      if (!p || this.versions.has(p.hash)) break;
+      const o = c.merge !== undefined ? get(c.merge) : undefined;
+      if (c.merge !== undefined && !o) break;
+      try {
+        checkLink(p, c, o);
+      } catch (e) {
+        if (!(e instanceof P2PError)) throw e;
+        return false;
+      }
+      line.push(p);
+      c = p;
+    }
+    if (line.length < 2) return false;
+    // What the line revoked, from the bottom up, refusing a version that re-lists a device revoked below it (or
+    // denied), as add() would.
+    const revoked = new Set<string>();
+    for (let i = line.length - 2; i >= 0; i--) {
+      const c = line[i];
+      const p = line[i + 1];
+      if (c.merge === undefined && c.devices.some((d) => !p.devices.includes(d) && (revoked.has(d) || this.denied.has(d)))) return false;
+      for (const d of revokedStep(c, get)) revoked.add(d);
+    }
+    if (!sharedByTips(tips, this.denied).devices.some((d) => revoked.has(d))) return false;
+    this.placeOver(doc);
+    for (const p of line.slice(1)) {
+      if (!this.versions.has(line[line.indexOf(p) - 1].hash)) break; // dropped by a check below it
+      if (this.add(p.jws, { ...opts, replace: false }).status !== "accepted") break;
+    }
+    return true;
+  }
+
+  /**
+   * #79: on unanchored history, `jws` (whose own parent isn't held) placed as the parent of the held versions
+   * that name it, when every such link checks out (a merge child whose other parent isn't held either is
+   * bound by hash alone until it is). Undefined when no held version names it, or the history is anchored
+   * (its lowest held versions are pruning's edge, not roots: nothing is gained below them).
+   */
+  private extendDown(hash: string, jws: string, opts: TimeOptions): ChainAddResult | undefined {
+    // At the cap, put() would prune the version just placed (the oldest non-tip) at once (#79 re-review).
+    if (this.versions.size >= MAX_CHAIN_VERSIONS) return undefined;
+    const children = this.childrenOf(hash);
+    if (children.length === 0 || this.anchored) return undefined;
+    const doc = verifyIdentityDoc(jws, opts);
+    if (doc.ik !== children[0].ik) fail("issuer-mismatch", "a different ik for this userId");
+    this.placeOver(doc);
+    return { status: "accepted", doc, unanchored: true };
+  }
+
+  /**
+   * Stores `doc` (#79 re-reviews), checking first the held versions that name it as prev or merge (placed
+   * before it: below a root, or an older version arriving after a newer one that named it). Whatever add()
+   * would refuse had `doc` come first is dropped with what was placed on it, never `doc`: a child whose link
+   * to it fails the chain rules (a merge once both its parents are held), and a version re-listing a device
+   * revoked on its ancestry now that the ancestry is known. A reload, which re-checks every link, then agrees.
+   */
+  private placeOver(doc: VerifiedIdentityDoc): void {
+    // `doc` is the genuine parent of every held version naming it (bound by hash). A held child whose link to
+    // it fails the rules (signed with the identity key, but not a valid next version of its parent) is what
+    // add() would have refused had the parent come first: dropped, with what was placed on it, never `doc`.
+    const bad: VerifiedIdentityDoc[] = [];
+    for (const child of this.childrenOf(doc.hash)) {
+      const prev = child.prev === doc.hash ? doc : this.versions.get(child.prev!);
+      const other = child.merge === undefined ? undefined : child.merge === doc.hash ? doc : this.versions.get(child.merge);
+      if (!prev || (child.merge !== undefined && !other)) continue; // a merge's other parent isn't held yet
+      try {
+        checkLink(prev, child, other);
+      } catch (e) {
+        if (!(e instanceof P2PError)) throw e;
+        bad.push(child);
+      }
+    }
+    if (bad.length > 0) this.dropWithDescendants(bad, { offChain: true });
+    this.put(doc);
+    // No-return along the links now known (#79 re-review): a held version re-listing a device revoked on its
+    // ancestry, now that the ancestry reaches further down, is what add() would refuse in the other order. It
+    // is dropped with what was placed on it (so a reload, which re-checks every link, agrees), never the parent.
+    // One pass down from the new version, carrying what each path revoked.
+    if (this.childrenOf(doc.hash).length === 0) return;
+    const violators: VerifiedIdentityDoc[] = [];
+    const revokedAt = new Map<string, Set<string>>([[doc.hash, this.revokedAlong(doc.hash)]]);
+    const queue = [doc];
+    for (let i = 0; i < queue.length; i++) {
+      const p = queue[i];
+      for (const c of this.childrenOf(p.hash)) {
+        if (revokedAt.has(c.hash)) continue;
+        let revoked: Set<string>;
+        if (c.merge === undefined) {
+          const above = revokedAt.get(p.hash)!;
+          if (c.devices.some((d) => !p.devices.includes(d) && (above.has(d) || this.denied.has(d)))) {
+            violators.push(c);
+            continue;
+          }
+          revoked = new Set(above);
+          for (const d of p.devices) if (!c.devices.includes(d)) revoked.add(d);
+        } else revoked = this.revokedAlong(c.hash); // a merge: both parents' ancestry (rare)
+        revokedAt.set(c.hash, revoked);
+        queue.push(c);
+      }
+    }
+    if (violators.length > 0) this.dropWithDescendants(violators);
+  }
+
+  /** Removes `docs` and every held version placed on them (prev or merge), as if never accepted. */
+  private dropWithDescendants(docs: readonly VerifiedIdentityDoc[], opts: { offChain?: boolean } = {}): void {
+    const doomed = new Set<string>();
+    const stack = docs.map((d) => d.hash);
+    while (stack.length > 0) {
+      const h = stack.pop()!;
+      if (doomed.has(h)) continue;
+      doomed.add(h);
+      for (const c of this.childrenOf(h)) stack.push(c.hash);
+    }
+    // Dropping only ever narrows (#79 fourth review): what each dropped version revoked relative to its held
+    // parent(s) goes on the denylist first, as a replacement carries a replaced branch's revocations (R1).
+    // #92: only for a no-return drop (a valid link) and what was placed on it. `offChain`: `docs` were dropped
+    // because their links to their parents are broken, so they and everything placed on them are off valid
+    // history and revoked nothing (a key holder hanging a valid child under a malformed version can't get the
+    // owner's devices denied for good).
+    if (opts.offChain) {
+      for (const h of doomed) this.versions.delete(h);
+      return;
+    }
+    for (const h of doomed) for (const d of validRevokedStep(this.versions.get(h)!, (x) => this.versions.get(x))) this.denied.add(d);
+    for (const h of doomed) this.versions.delete(h);
+  }
+
+  /** The held versions naming `hash` as prev or merge. */
+  private childrenOf(hash: string): VerifiedIdentityDoc[] {
+    let m = this.childMemo;
+    if (!m || m.rev !== this.versions.rev) {
+      const children = new Map<string, VerifiedIdentityDoc[]>();
+      for (const v of this.versions.values()) {
+        for (const p of [v.prev, v.merge]) if (p) (children.get(p) ?? children.set(p, []).get(p)!).push(v);
+      }
+      m = this.childMemo = { rev: this.versions.rev, children };
+    }
+    return m.children.get(hash) ?? [];
+  }
+
+  /**
+   * #79: replaces the held history with `jws` like jumpTo, carrying the same revocation denylist, without
+   * flagging a history gap: a refresh's L5 replacement of history that was unanchored when the refresh began.
+   */
+  replaceWith(jws: string, opts: TimeOptions = {}): VerifiedIdentityDoc {
+    const doc = verifyIdentityDoc(jws, opts);
+    if (doc.iss !== this.iss) fail("issuer-mismatch", `document of ${doc.iss}, chain of ${this.iss}`);
+    const held = this.anyHeld();
+    if (held && held.ik !== doc.ik) fail("issuer-mismatch", "a different ik for this userId");
+    if (held && doc.ver <= this.view().head.ver) fail("chain-broken", "a replacement must move forward");
+    this.replaceHistory(doc);
+    return doc;
   }
 
   /**
@@ -735,9 +1455,13 @@ export class IdentityChain {
   private replaceHistory(doc: VerifiedIdentityDoc): void {
     // P3: a rotated identity never comes back, by a jump or an unanchored replacement either.
     if (this.rotated) fail("identity-rotated", `${this.iss} was rotated: its history can't be replaced`);
-    for (const tip of this.tips()) for (const d of this.revokedAlong(tip.hash)) this.denied.add(d);
+    // Every held tip, strays too (#74): what any held branch revoked stays revoked.
+    for (const tip of this.rawTips()) for (const d of this.revokedAlong(tip.hash)) this.denied.add(d);
     this.versions.clear();
     this.versions.set(doc.hash, doc);
+    this.anchoredGenesis.clear();
+    this.legacyAnchored = false;
+    this.anchorRev++;
   }
 
   /**
@@ -782,12 +1506,56 @@ export class IdentityChain {
     if (this.versions.size > MAX_CHAIN_VERSIONS) {
       const tips = new Set(this.tips().map((t) => t.hash));
       const oldest = [...this.versions.values()].filter((v) => !tips.has(v.hash)).sort((a, b) => a.ver - b.ver)[0];
-      if (oldest) this.versions.delete(oldest.hash);
+      if (oldest) {
+        // #74: a counted genesis pruned away still anchors the history, and a later replay of it is a stray.
+        if (oldest.prev === null && !this.strays().has(oldest.hash)) {
+          this.anchoredGenesis.add(oldest.hash);
+          this.anchorRev++;
+        }
+        this.versions.delete(oldest.hash);
+      }
     }
   }
 
-  /** Versions that no held version names as prev or merge. */
+  /**
+   * #81: `hash` is a ver-1 genesis pruning dropped from counted history (anchoredGenesis). It is known history
+   * that add() refuses to store again, so a gap whose missing version is one can't be filled, by any relay.
+   */
+  isPrunedGenesis(hash: string): boolean {
+    return this.anchoredGenesis.has(hash);
+  }
+
+  /**
+   * #79: the held versions whose parent (or merge parent) isn't held, but for a genesis: the unanchored roots,
+   * with the first missing parent each needs. What such a root revoked (relative to its parent) isn't known
+   * until that parent is, so a refresh about to replace or jump over unanchored history walks these first.
+   */
+  roots(): { d: VerifiedIdentityDoc; need: string }[] {
+    const out: { d: VerifiedIdentityDoc; need: string }[] = [];
+    for (const v of this.versions.values()) {
+      if (v.prev === null) continue;
+      const need = !this.versions.has(v.prev) ? v.prev : v.merge !== undefined && !this.versions.has(v.merge) ? v.merge : undefined;
+      if (need !== undefined) out.push({ d: v, need });
+    }
+    return out;
+  }
+
+  /** Versions that no held version names as prev or merge, but for strays (#74). */
   tips(): VerifiedIdentityDoc[] {
+    const strays = this.strays();
+    return strays.size === 0 ? this.rawTips() : this.rawTips().filter((v) => !strays.has(v.hash));
+  }
+
+  /**
+   * Every held tip, strays included (#74), highest `ver` first: for what an owner must be told about (a
+   * rotation or a version it didn't publish on any held branch), never for what the view trusts.
+   */
+  allTips(): VerifiedIdentityDoc[] {
+    return this.rawTips();
+  }
+
+  /** Versions that no held version names as prev or merge, highest `ver` first (tie: higher jwsHash). */
+  private rawTips(): VerifiedIdentityDoc[] {
     const parents = new Set<string>();
     for (const v of this.versions.values()) {
       if (v.prev) parents.add(v.prev);
@@ -801,9 +1569,19 @@ export class IdentityChain {
     const tips = this.tips();
     if (tips.length === 0) fail("identity-unknown", `no identity document for ${this.iss}`);
     const head = tips[0];
-    const devices = head.devices.filter((d) => tips.every((t) => t.devices.includes(d)) && !this.denied.has(d));
+    // #35: a newer verified version not connected yet narrows the allowlist and the key holders.
+    // #92: so do current versions an incomplete refresh left out at or below the head (noteLeftOut).
+    const cap = [...this.pendingCap(), ...this.leftOutCap()];
+    // #74: a stray isn't intersected, but what it signed still applies: the devices revoked along it stay out
+    // (a replay of genuine history only carries genuine revocations, and a revoked did never returns).
+    const strays = this.strays();
+    const strayTips = strays.size === 0 ? [] : this.rawTips().filter((t) => strays.has(t.hash));
+    const strayRevoked = new Set(strayTips.flatMap((t) => [...this.revokedAlong(t.hash)]));
+    const devices = head.devices.filter(
+      (d) => tips.every((t) => t.devices.includes(d)) && !this.denied.has(d) && !strayRevoked.has(d) && cap.every((p) => p.devices.includes(d)),
+    );
     // S3: key holders are the head's (intersected across a fork), limited to the denied-filtered allowlist.
-    const keyholders = head.keyholders.filter((d) => tips.every((t) => t.keyholders.includes(d)) && devices.includes(d));
+    const keyholders = head.keyholders.filter((d) => tips.every((t) => t.keyholders.includes(d)) && devices.includes(d) && cap.every((p) => p.keyholders.includes(d)));
     const relays = [...new Set(tips.flatMap((t) => t.relays))];
     return {
       iss: this.iss,
@@ -816,7 +1594,8 @@ export class IdentityChain {
       relays,
       exp: Math.max(...tips.map((t) => t.exp)),
       historyGap: this.gap,
-      rotations: tips.filter((t) => t.rotation !== undefined).map((t) => ({ ...t.rotation! })),
+      // A stray's rotation is shown too (#74): the identity's final version, on whichever held branch.
+      rotations: [...tips, ...strayTips].filter((t) => t.rotation !== undefined).map((t) => ({ ...t.rotation! })),
     };
   }
 

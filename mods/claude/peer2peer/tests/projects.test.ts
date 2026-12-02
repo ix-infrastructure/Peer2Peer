@@ -20,6 +20,10 @@ const PRIVATE = { sid: 'x', ref: 'ffffff', ver: 1, vis: 'private', parts: [] }
 describe('project boundaries: guards (lib)', () => {
   test('`p2p project share|private` is the person\'s: refused from the shell; show and ls only read', () => {
     expect(mutatingP2PVerb('p2p project share c_team')).toBe('project share')
+    // L1: a delivery receipt is the mod's own report, own-agents the person's choice; as words in text they pass.
+    expect(mutatingP2PVerb('p2p receipt p2p.message:abc --from-session s1 --outcome shown')).toBe('receipt')
+    expect(mutatingP2PVerb('p2p own-agents deliver')).toBe('own-agents')
+    expect(mutatingP2PVerb('p2p send --from-session s1 --to x receipt')).toBeNull()
     expect(mutatingP2PVerb('p2p project share --person ben@bbbb-bbbb-bbbb-bbbb')).toBe('project share')
     expect(mutatingP2PVerb('cd ~/work/api && p2p project private')).toBe('project private')
     expect(mutatingP2PVerb('bash -c "p2p project share"')).toBe('project share')
@@ -149,8 +153,8 @@ describe('project boundaries: the mod', () => {
     await $.tool.call({ tool: 'Bash', tool_use_id: 'b2', command: "grep -r token ../other-repo/src && ls '~/notes'" } as never)
     await settle(w, () => handed(w).includes('/work/other-repo/src'))
     const dirs = handed(w)
-    // A file's folder; a folder as named.
-    expect(dirs).toEqual(expect.arrayContaining(['/work/secret', '/work/other-repo/src']))
+    // A path as written (the CLI finds a file's folder); a folder as named.
+    expect(dirs).toEqual(expect.arrayContaining(['/work/secret/keys.ts', '/work/other-repo/src']))
     // A relative search root (Grep, Glob) resolves against where the session is.
     expect(toolPaths({ tool: 'Grep', pattern: 'x', path: '../third' }, '/work/web')).toEqual(['/work/third'])
   })
@@ -167,7 +171,8 @@ describe('project boundaries: the mod', () => {
     const w = world(on, { gitTop: '/work/web', store: { 'dirs:claude-session-1': { dirs: many, over: false, at: 1 } } })
     await start($, w)
     await settle(w, () => ran(w, 'status').length > 0)
-    expect(ran(w, 'status').at(-1)?.env?.P2P_PROJECT_DIRS_OVER).toBe('1')
+    // Said as the cause (the CLI words its refusal from it): too many folders, not an unresolved path.
+    expect(ran(w, 'status').at(-1)?.env?.P2P_PROJECT_DIRS_OVER).toBe('folders')
   })
 })
 
@@ -180,7 +185,7 @@ describe('project boundaries: the shell guard (H4, H5)', () => {
     expect(p2pSessionArgs('p2p send --from-\\session x1')).toEqual(['x1'])
     expect(shellPaths('cat /a/b ../c ~/d e', '/w/r', '/home/u')).toEqual({ paths: ['/a/b', '/w/c', '/home/u/d'], over: false })
     // $HOME and $PWD expand; any other expansion in a path can't be resolved: private.
-    expect(shellPaths('cat $HOME/notes/a.md ${PWD}/../x', '/w/r', '/home/u')).toEqual({ paths: ['/home/u/notes', '/w/x'], over: false })
+    expect(shellPaths('cat $HOME/notes/a.md ${PWD}/../x', '/w/r', '/home/u')).toEqual({ paths: ['/home/u/notes/a.md', '/w/x'], over: false })
     expect(shellPaths('cat $SECRET_DIR/keys', '/w/r', '/home/u').over).toBe(true)
     // Quoted text is never an expansion, and $PWD/$HOME expand anywhere in a word (M2).
     expect(shellPaths("sed 's/$/;/' notes.txt", '/w/r').over).toBe(false)
@@ -191,7 +196,7 @@ describe('project boundaries: the shell guard (H4, H5)', () => {
     expect(shellPaths('tsc --outDir=$OUT/dist', '/w/r').over).toBe(true)
     expect(shellPaths('cat "$(echo /secret)/k"', '/w/r', '/home/u').over).toBe(true)
     // Relative ones resolve against the folder (a symlink in it binds its target's project, in the CLI).
-    expect(shellPaths('cat link/inside.txt', '/w/r').paths).toEqual(['/w/r/link'])
+    expect(shellPaths('cat link/inside.txt', '/w/r').paths).toEqual(['/w/r/link/inside.txt'])
     // Past the per-command cap: private, never the first N.
     expect(shellPaths(Array.from({ length: 300 }, (_, i) => `/p${i}/x`).join(' '), '/w/r').over).toBe(true)
     // Padding can't push a session id past what is read.
@@ -215,7 +220,11 @@ describe('project boundaries: the shell guard (H4, H5)', () => {
     const w = world(on)
     await start($, w)
     const r = await $.tool.call({ tool: 'Bash', tool_use_id: 'q1', command: "p2p send --from-session=''fake --to ben hi" } as never)
-    expect(JSON.stringify(r)).toContain('speaks only for this session')
+    // Quoted, the send guard refuses it first (a word it can't read as written fails closed: review of #66).
+    expect(JSON.stringify(r)).toMatch(/speaks only for this session|send \(no --from-session\)/)
+    const plain = await $.tool.call({ tool: 'Bash', tool_use_id: 'q2', command: 'p2p send --from-session=fake --to ben hi' } as never)
+    expect(JSON.stringify(plain)).toContain('speaks only for this session')
+    expect(ran(w, 'send')).toHaveLength(0)
   })
 
   test('folders stay pending through runs that don\'t bind (ix inbox, a dry run): only a run that answers bound: true clears them (R2)', async ($, on) => {
@@ -241,6 +250,38 @@ describe('project boundaries: the shell guard (H4, H5)', () => {
     await settle(w, () => ran(w, 'status').length > 0 && w.spawnEnvs.length > 0)
     expect(ran(w, 'status').at(-1)?.env?.P2P_PERSON_TOKEN).toBe(token)
     for (const env of w.spawnEnvs) expect((env as Record<string, string> | undefined)?.P2P_PERSON_TOKEN).toBeUndefined()
+  })
+
+  test('a token the CLI refuses as stale (#70: person.key replaced once the identity exists) is read again, and the command runs once more', async ($, on) => {
+    const A = 'A'.repeat(43)
+    const B = 'B'.repeat(43)
+    const options: { personToken?: string; isTokenChecked: boolean } = { personToken: A, isTokenChecked: true }
+    const w = world(on, options)
+    await start($, w)
+    // The first run's typed join carries the token the mod made; the CLI then replaces person.key.
+    await slash($, 'peers', `join ${CODE}`)
+    expect(ran(w, 'join').at(-1)?.env?.P2P_PERSON_TOKEN).toBe(A)
+    options.personToken = B
+    await slash($, 'peers', 'project share c_team')
+    expect(ran(w, 'project', 'share').map(r => r.env?.P2P_PERSON_TOKEN)).toEqual([A, B])
+    // From then on the new one, with no refusal first.
+    await slash($, 'peers', 'project share c_team')
+    expect(ran(w, 'project', 'share').map(r => r.env?.P2P_PERSON_TOKEN)).toEqual([A, B, B])
+    // The new token can't be read (the script prints nothing): the refusal stands, run once only, says
+    // how to get out of it, and the old token is kept rather than none for the rest of the session.
+    options.personToken = ''
+    const refused = await slash($, 'peers', 'project share c_team')
+    expect(ran(w, 'project', 'share').length).toBe(4)
+    expect(refused.text).toContain("isn't this device's person token")
+    expect(refused.text).toContain('check that the person.key file named above exists')
+    expect(refused.text).toContain('reload the Peer2Peer plugin')
+    await slash($, 'peers', 'project share c_team')
+    expect(ran(w, 'project', 'share').at(-1)?.env?.P2P_PERSON_TOKEN).toBe(B)
+    // Readable again: the next command reads it and goes through.
+    const C = 'C'.repeat(43)
+    options.personToken = C
+    await slash($, 'peers', 'project share c_team')
+    expect(ran(w, 'project', 'share').slice(-2).map(r => r.env?.P2P_PERSON_TOKEN)).toEqual([B, C])
   })
 
   test('the held Join reads the person token itself, so it works in a session that has none yet (after /clear or a resume)', async ($, on) => {
