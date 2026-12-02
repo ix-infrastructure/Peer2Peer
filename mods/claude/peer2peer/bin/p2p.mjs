@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// @peer2peer/core 0.1.4 321d9233bad61633
+// @peer2peer/core 0.1.4 b000a711d34f9167
 import { createRequire as __p2pCreateRequire } from "node:module";
 const require = __p2pCreateRequire(import.meta.url);
 var __create = Object.create;
@@ -270,14 +270,19 @@ function b64uEncode(bytes2) {
   return out;
 }
 function b64uDecode(s2, expectedLength) {
-  if (typeof s2 !== "string" || !B64U_RE.test(s2) || s2.length % 4 === 1)
+  if (typeof s2 !== "string" || s2.length % 4 === 1)
     fail("malformed", "invalid base64url");
-  const out = new Uint8Array(Math.floor(s2.length * 3 / 4));
+  const n = s2.length;
+  const out = new Uint8Array(Math.floor(n * 3 / 4));
   let acc = 0;
   let bits = 0;
   let o = 0;
-  for (const c of s2) {
-    acc = acc << 6 | B64U_INDEX.get(c);
+  for (let i = 0; i < n; i++) {
+    const c = s2.charCodeAt(i);
+    const v = c < 128 ? B64U_VALUE[c] : -1;
+    if (v < 0)
+      fail("malformed", "invalid base64url");
+    acc = acc << 6 | v;
     bits += 6;
     if (bits >= 8) {
       bits -= 8;
@@ -360,14 +365,18 @@ function bytesEqual(a, b) {
     d |= a[i] ^ b[i];
   return d === 0;
 }
-var B64U_RE, B64U_ALPHABET, B64U_INDEX, B32_ALPHABET, B32_INDEX, encoder, decoder;
+var B64U_ALPHABET, B64U_VALUE, B32_ALPHABET, B32_INDEX, encoder, decoder;
 var init_encoding = __esm({
   "packages/core/dist/encoding.js"() {
     "use strict";
     init_errors();
-    B64U_RE = /^[A-Za-z0-9_-]*$/;
     B64U_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    B64U_INDEX = new Map([...B64U_ALPHABET].map((c, i) => [c, i]));
+    B64U_VALUE = (() => {
+      const t2 = new Int8Array(128).fill(-1);
+      for (let i = 0; i < 64; i++)
+        t2[B64U_ALPHABET.charCodeAt(i)] = i;
+      return t2;
+    })();
     B32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
     B32_INDEX = new Map([...B32_ALPHABET].map((c, i) => [c, i]));
     encoder = new TextEncoder();

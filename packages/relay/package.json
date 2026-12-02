@@ -58,6 +58,7 @@
     "test": "vitest run",
     "test:resilience": "vitest run --config resilience/vitest.config.ts",
     "test:fuzz": "vitest run --config resilience/vitest.fuzz.config.ts",
+    "bench:load": "node bench/load.mjs",
     "start": "node dist/bin.js",
     "prepublishOnly": "node -e \"console.error('Do not publish from this directory: publish the tarballs scripts/release-pack.mjs builds (see docs/releasing.md).');process.exit(1)\"",
     "install-scripts:checksums": "node ../../scripts/install-relay-checksums.mjs"

@@ -2,6 +2,19 @@
 
 All five npm packages (`@peer2peer/core`, `relay`, `codex-bridge`, `cli` and `ext-ix`) and the Claude Code mod are released together and always carry the same version. [docs/releasing.md](docs/releasing.md) describes how a release is made.
 
+## Unreleased
+
+### Relay
+
+- **A load bench for the relay, and what it found** ([docs/relay-capacity.md](docs/relay-capacity.md)). `packages/relay/bench/load.mjs` drives a local relay with simulated devices, each a user with its own keys, speaking the real protocol through `@peer2peer/core`. It measures connections and memory per connection, envelope throughput and delivery latency at four sizes, SQLite growth, drain and 7-day expiry, abuse (first-contact, bad-signature and authentication floods, oversized frames, slowloris, many connections from one address) against an honest canary, and the 512 MB container. It only ever starts and dials a relay on 127.0.0.1.
+- **Acks are applied together.** Clients ack each envelope in its own frame, and the relay deleted each in its own SQLite transaction, which wrote about as much to the write-ahead log as storing the envelope. Acks have no reply, so the relay now applies every ack that arrived in one event-loop turn in one transaction (at most 2,048 rids, then it yields). An ack not yet applied when a client reconnects only means a redelivery, which clients already drop. Nothing changes on the wire.
+- **Less CPU per envelope:** the relay decodes each envelope once instead of twice (the signature is checked over the bytes the first decode kept), and wire rids use one long-lived AES block cipher instead of a new one per rid.
+- **Slow request headers are cut off after 10 s** (was Node's 60 s, checked every 30 s). A socket that hasn't finished its headers isn't a connection yet, so no per-address limit counted it.
+
+### Core
+
+- `b64uDecode` uses a lookup table: about 7× faster on large inputs (a 64 KiB envelope took about 1 ms to decode), with exactly the same strictness, checked against the previous decoder. The committed `p2p.mjs` and ext-ix bundles are rebuilt.
+
 ## 0.1.4
 
 Agent sandboxes set up for you, keys in the OS keychain, a Codex bridge that reads newer Codex versions, and identity-history and rotation hardening. Nothing changes on the wire: 0.1.4 clients interoperate in both directions with 0.1.3 and 0.1.2, which the cross-version matrix ([docs/compatibility.md](docs/compatibility.md)) checks against the previous two releases, as committed at their tags and as npm installs them.

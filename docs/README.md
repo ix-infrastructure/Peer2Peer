@@ -28,6 +28,7 @@
 |---|---|
 | [Run a relay](run-a-relay.md) | For whoever runs your group's relay: Docker or Node, TLS, limits, discovery, operations, the privacy promise |
 | [Run a relay on any machine](run-a-relay-on-any-machine.md) | A private team relay on hardware you have (old laptop, mini PC, Raspberry Pi, Jetson, NAS, cheap VPS, Windows): install scripts, the `small` preset, storage, Tailscale or Cloudflare Tunnel, backups, upgrades |
+| [Relay capacity](relay-capacity.md) | How much one relay handles, measured: connections, throughput and latency, storage, abuse, the 512 MB container, and the load bench that reproduces it |
 | [A public relay (future)](future/public-relay.md) | Not planned for launch. The hardened recipe for an open relay on a small VM (Docker Compose + Caddy) or Fly.io: firewall, backups, upgrades, monitoring, logs, abuse. Most of it applies to any internet-facing relay |
 | [Releasing](releasing.md) | How maintainers publish the npm packages |
 | [Protocol v2 draft](protocol-v2.md) | The never-enabled v2 draft whose rules v3 cites |
