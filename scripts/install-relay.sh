@@ -48,8 +48,8 @@
 # release.yml attaches a deterministic peer2peer-<ver>-src.tar.gz; GitHub's
 # generated /archive/ tarballs aren't guaranteed to be byte-stable, so the
 # scripts never use those.
-RELAY_VERSION="0.1.3"
-RELAY_SOURCE_SHA256="520a8523b6ad0a1de6e908b93725362f6aae80ec57f7fff0ecce7863a185af35"
+RELAY_VERSION="0.1.4"
+RELAY_SOURCE_SHA256="3aa74c9b15aac3303c477072570fb40b000bd143dde64d9a6812d415d8356732"
 RELAY_SOURCE_URL_BASE="https://github.com/ix-infrastructure/Peer2Peer/releases/download"
 # TODO(first release): once releases publish a multi-arch image (for example on
 # GHCR), pull it by digest here instead of building locally.
@@ -196,8 +196,13 @@ detect_mem_mb() {
   if [ -r /proc/meminfo ]; then
     awk '/^MemTotal:/ { printf "%d\n", $2 / 1024 }' /proc/meminfo
   elif have sysctl; then
-    b=$(sysctl -n hw.memsize 2>/dev/null) && [ -n "$b" ] && echo $((b / 1048576))
+    # A failed sysctl must not abort main under set -e before the 2048 MB
+    # fallback runs (MEM_MB=${P2P_DETECT_MEM_MB-$(detect_mem_mb)}).
+    if b=$(sysctl -n hw.memsize 2>/dev/null) && [ -n "$b" ]; then
+      echo $((b / 1048576))
+    fi
   fi
+  return 0
 }
 
 detect_glibc() {

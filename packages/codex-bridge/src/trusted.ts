@@ -126,6 +126,7 @@ export class RolloutReader implements TranscriptSource {
   private untrusted: string | undefined;
   private ever: Set<string> | "all" | "unknown" = new Set();
   private typed = 0;
+  private reading: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly codexHome: string,
@@ -139,7 +140,18 @@ export class RolloutReader implements TranscriptSource {
     return this.last;
   }
 
-  async refresh(): Promise<TrustedMode | null> {
+  /**
+   * One read at a time: callers overlap (a tool call, an incoming message, a release request), and two
+   * reads from the same offset would count every line twice and leave the offset past the file's end.
+   * Each caller waits for the read before it, then reads whatever is new since.
+   */
+  refresh(): Promise<TrustedMode | null> {
+    const next = this.reading.then(() => this.readNew());
+    this.reading = next.catch(() => null);
+    return next;
+  }
+
+  private async readNew(): Promise<TrustedMode | null> {
     if (this.untrusted) return this.last;
     if (!this.path) {
       const all = await findRollouts(join(this.codexHome, "sessions"), this.threadId);
