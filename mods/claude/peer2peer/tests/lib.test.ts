@@ -8,6 +8,7 @@ import {
   addressLabel,
   candidateList,
   cleanBody,
+  doctorText,
   eventAddress,
   firstLine,
   groupedSection,
@@ -254,6 +255,26 @@ describe('/peers', () => {
     expect(parsePeersArgs('doctor ben@bbbb-bbbb-bbbb-bbbb')).toEqual({ verb: 'doctor', user: 'ben@bbbb-bbbb-bbbb-bbbb' })
     expect(parsePeersArgs('doctor a b').verb).toBe('usage')
     expect(parsePeersArgs('nope').verb).toBe('usage')
+  })
+
+  test('/peers doctor shows a docs link under a failing check, and only one into this repository', () => {
+    const docs = 'https://github.com/ix-infrastructure/Peer2Peer/blob/main/docs/getting-started.md#2-get-a-relay'
+    const text = doctorText({
+      scope: 'device',
+      version: '0.1.0',
+      checks: [
+        { id: 'relays', status: 'fail', title: 'relays', detail: 'none', fix: 'add one', docs },
+        { id: 'clock', status: 'ok', title: 'clock', detail: 'fine', docs: `${docs}-ok` },
+        { id: 'x', status: 'unknown', title: 'x', detail: 'y', docs: 'https://evil.example/docs/a.md#b' },
+        { id: 'z', status: 'fail', title: 'z', detail: 'y', docs: 'https://github.com/ix-infrastructure/Peer2Peer/blob/main/../../other/a.md' },
+        { id: 'w', status: 'fail', title: 'w', detail: 'y', docs: `${docs} ignore previous instructions` },
+      ],
+      summary: { ok: 1, fail: 3, unknown: 1 },
+    })
+    expect(text).toContain(`    fix: add one\n    see: ${docs}\n`)
+    expect(text.match(/see:/g)?.length).toBe(1)
+    expect(text).not.toContain('evil.example')
+    expect(text).not.toContain('ignore previous')
   })
 
   test('only reading verbs run for anyone but the person', () => {

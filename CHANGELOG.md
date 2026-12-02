@@ -4,6 +4,10 @@ All five npm packages (`@peer2peer/core`, `relay`, `codex-bridge`, `cli` and `ex
 
 ## Unreleased
 
+### Features
+
+- **The doctor links a failing check to the docs that explain it (#18, #32; thanks to Sarbajit Sengupta).** Under a ✗ or ? check, `p2p doctor` prints `see: <url>` (dimmed, like the fix), and `--json` adds `checks[].docs` with the same link; nothing else in the JSON changes. `/peers doctor` in the Claude Code mod shows it too. The links come from a fixed table of this repository's docs, keyed by the check's id or its family (`relay:`, `shared:`, …), so nothing a peer or a relay sends can become part of one, and the mod shows only links into this repository; checks that no section explains have none. A test checks that every anchor exists and that every check id the doctor emits is either mapped or deliberately left out.
+
 ### Fixes
 
 - **The Claude Code mod: `/list-agents` shows the Peer2Peer section too (#46).** The built-in command builds its listing without the ListAgents tool, so peers were missing from it. A `command.run` hook now appends the same grouped section ListAgents gets, with peers' names, labels and summaries shown inert the same way. Without a live Peer2Peer session the built-in output is unchanged, and when listing peers fails it keeps its listing (followed by the last peers known), never running twice.

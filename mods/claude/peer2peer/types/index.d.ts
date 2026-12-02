@@ -217,8 +217,8 @@ export type HeldItem = {
   choices?: { userId: string; address: string }[]
 }
 
-/** One `p2p doctor` check: ✓ ok, ✗ fail (with a fix), ? unknown (with what would tell). */
-export type DoctorCheck = { id: string; status: 'ok' | 'fail' | 'unknown'; title: string; detail: string; fix?: string }
+/** One `p2p doctor` check: ✓ ok, ✗ fail (with a fix), ? unknown (with what would tell), and a link to the docs that explain it. */
+export type DoctorCheck = { id: string; status: 'ok' | 'fail' | 'unknown'; title: string; detail: string; fix?: string; docs?: string }
 
 /** `p2p doctor [user] --json`. */
 export type DoctorResult = {

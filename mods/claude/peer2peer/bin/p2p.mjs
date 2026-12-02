@@ -42094,10 +42094,56 @@ async function modVersions(root) {
   }
   return out;
 }
+var CHECK_DOCS = Object.freeze({
+  clock: "packages/p2p/README.md#doctor",
+  version: "docs/getting-started.md#3-install",
+  "version:": "docs/compatibility.md#seeing-versions",
+  identity: "docs/getting-started.md#4-set-up-and-invite",
+  "key-storage": "docs/keychain.md#check-the-result-with-p2p-doctor",
+  device: "packages/p2p/README.md#doctor",
+  "other-devices": "docs/compatibility.md#project-boundaries",
+  relays: "docs/getting-started.md#2-get-a-relay",
+  "relay:": "docs/run-a-relay.md#operations",
+  "published:": "docs/run-a-relay.md#identity-documents-what-a-relay-can-and-cant-vouch-for",
+  document: "docs/run-a-relay.md#identity-documents-what-a-relay-can-and-cant-vouch-for",
+  "their-document": "docs/run-a-relay.md#identity-documents-what-a-relay-can-and-cant-vouch-for",
+  "document-fork": "docs/run-a-relay.md#identity-documents-what-a-relay-can-and-cant-vouch-for",
+  "document-rotated": "packages/p2p/README.md#identity-rotation",
+  "their-rotation": "packages/p2p/README.md#identity-rotation",
+  suspended: "packages/p2p/README.md#identity-rotation",
+  friendship: "docs/getting-started.md#4-set-up-and-invite",
+  "cap-ours": "docs/getting-started.md#4-set-up-and-invite",
+  "cap-theirs": "docs/getting-started.md#4-set-up-and-invite",
+  "default-circle": "docs/getting-started.md#7-control-what-you-share",
+  shared: "docs/getting-started.md#6-see-each-other",
+  "shared:": "docs/getting-started.md#7-control-what-you-share",
+  "their-session:": "docs/getting-started.md#7-control-what-you-share",
+  "their-sessions": "docs/getting-started.md#6-see-each-other",
+  publisher: "docs/getting-started.md#6-see-each-other",
+  received: "docs/getting-started.md#6-see-each-other",
+  watch: "docs/getting-started.md#6-see-each-other",
+  "sandbox-claude": "docs/security/threat-model.md#the-hard-barrier-sandbox-your-agents",
+  "sandbox-codex": "docs/security/threat-model.md#the-hard-barrier-sandbox-your-agents",
+  ix: "docs/extensions.md#available-ix-xix-open-source",
+  "ix-extension": "docs/extensions.md#available-ix-xix-open-source",
+  "ix-backend": "docs/extensions.md#available-ix-xix-open-source",
+  "ix-workspace": "docs/extensions.md#available-ix-xix-open-source",
+  "ix-memory": "docs/extensions.md#available-ix-xix-open-source",
+  "ix-memory-dropped": "docs/extensions.md#available-ix-xix-open-source",
+  "ix-memory-last": "docs/extensions.md#available-ix-xix-open-source"
+});
+var DOCS_BASE = "https://github.com/ix-infrastructure/Peer2Peer/blob/main/";
+function doctorDocs(id2) {
+  const colon = id2.indexOf(":");
+  const key = colon < 0 ? id2 : `${id2.slice(0, colon)}:`;
+  const page = Object.hasOwn(CHECK_DOCS, key) ? CHECK_DOCS[key] : void 0;
+  return page ? `${DOCS_BASE}${page}` : void 0;
+}
 var Checks = class {
   list = [];
   add(id2, status, title, detail, fix) {
-    const c = { id: id2, status, title, detail, ...fix && status !== "ok" ? { fix } : {} };
+    const docs = status !== "ok" ? doctorDocs(id2) : void 0;
+    const c = { id: id2, status, title, detail, ...fix && status !== "ok" ? { fix } : {}, ...docs ? { docs } : {} };
     this.list.push(c);
     return c;
   }
@@ -42759,6 +42805,7 @@ function formatDoctor(r) {
   for (const x of r.checks) {
     lines.push(`${MARK2[x.status]} ${x.title}: ${x.detail}`);
     if (x.fix) lines.push(`    ${x.status === "unknown" ? "to tell" : "fix"}: ${x.fix}`);
+    if (x.docs && x.status !== "ok") lines.push(`    see: ${x.docs}`);
   }
   if (r.dataFlow) lines.push("", ...formatDataFlow(r.dataFlow));
   lines.push("", `${r.summary.ok} ✓  ${r.summary.fail} ✗  ${r.summary.unknown} ?`);
@@ -44591,7 +44638,7 @@ function prettyDoctor(r, plain, p) {
     if (s2.startsWith("✓")) return st.green("✓") + s2.slice(1);
     if (s2.startsWith("✗")) return st.red("✗") + s2.slice(1);
     if (s2.startsWith("?")) return st.yellow("?") + s2.slice(1);
-    if (/^\s+(fix|to tell):/.test(s2)) return st.dim(s2);
+    if (/^\s+(fix|to tell|see):/.test(s2)) return st.dim(s2);
     return s2;
   }).join("\n").concat(r.summary.fail === 0 ? `
 ${st.green("Everything checks out.")}` : "");

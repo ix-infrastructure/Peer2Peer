@@ -79,6 +79,8 @@ export interface Check {
   detail: string;
   /** One line: what to do (✗), or what would tell (?). */
   fix?: string;
+  /** More detail in the project's documentation, when a relevant section exists. */
+  docs?: string;
 }
 
 export interface DoctorResult {
@@ -385,10 +387,72 @@ export async function modVersions(root: string): Promise<{ plugin?: string; bund
 // ---------------------------------------------------------------------------
 // The checks
 
+/**
+ * Where each check is explained, as a path in this repository. Keyed by the check's id, or by its
+ * family with a trailing colon for ids like `relay:<url>` (only the literal part before the first
+ * colon is ever looked up). A check with no section that explains it has no entry on purpose:
+ * `user`, `pending-heads`, `inbound`, `inbound-old`, `blocked`, `held:`, `features`, `graph:` and
+ * `ix-memory-root` (the last three are only ever ok).
+ */
+export const CHECK_DOCS: Readonly<Record<string, string>> = Object.freeze({
+  clock: "packages/p2p/README.md#doctor",
+  version: "docs/getting-started.md#3-install",
+  "version:": "docs/compatibility.md#seeing-versions",
+  identity: "docs/getting-started.md#4-set-up-and-invite",
+  "key-storage": "docs/keychain.md#check-the-result-with-p2p-doctor",
+  device: "packages/p2p/README.md#doctor",
+  "other-devices": "docs/compatibility.md#project-boundaries",
+  relays: "docs/getting-started.md#2-get-a-relay",
+  "relay:": "docs/run-a-relay.md#operations",
+  "published:": "docs/run-a-relay.md#identity-documents-what-a-relay-can-and-cant-vouch-for",
+  document: "docs/run-a-relay.md#identity-documents-what-a-relay-can-and-cant-vouch-for",
+  "their-document": "docs/run-a-relay.md#identity-documents-what-a-relay-can-and-cant-vouch-for",
+  "document-fork": "docs/run-a-relay.md#identity-documents-what-a-relay-can-and-cant-vouch-for",
+  "document-rotated": "packages/p2p/README.md#identity-rotation",
+  "their-rotation": "packages/p2p/README.md#identity-rotation",
+  suspended: "packages/p2p/README.md#identity-rotation",
+  friendship: "docs/getting-started.md#4-set-up-and-invite",
+  "cap-ours": "docs/getting-started.md#4-set-up-and-invite",
+  "cap-theirs": "docs/getting-started.md#4-set-up-and-invite",
+  "default-circle": "docs/getting-started.md#7-control-what-you-share",
+  shared: "docs/getting-started.md#6-see-each-other",
+  "shared:": "docs/getting-started.md#7-control-what-you-share",
+  "their-session:": "docs/getting-started.md#7-control-what-you-share",
+  "their-sessions": "docs/getting-started.md#6-see-each-other",
+  publisher: "docs/getting-started.md#6-see-each-other",
+  received: "docs/getting-started.md#6-see-each-other",
+  watch: "docs/getting-started.md#6-see-each-other",
+  "sandbox-claude": "docs/security/threat-model.md#the-hard-barrier-sandbox-your-agents",
+  "sandbox-codex": "docs/security/threat-model.md#the-hard-barrier-sandbox-your-agents",
+  ix: "docs/extensions.md#available-ix-xix-open-source",
+  "ix-extension": "docs/extensions.md#available-ix-xix-open-source",
+  "ix-backend": "docs/extensions.md#available-ix-xix-open-source",
+  "ix-workspace": "docs/extensions.md#available-ix-xix-open-source",
+  "ix-memory": "docs/extensions.md#available-ix-xix-open-source",
+  "ix-memory-dropped": "docs/extensions.md#available-ix-xix-open-source",
+  "ix-memory-last": "docs/extensions.md#available-ix-xix-open-source",
+});
+
+/** Every link starts here: this repository's files on main, nothing else. */
+export const DOCS_BASE = "https://github.com/ix-infrastructure/Peer2Peer/blob/main/";
+
+/**
+ * The documentation link for a check id. Static links only: the lookup key is the id itself or the
+ * literal family before its first colon, and the URL comes from the table, so peer-controlled parts
+ * of an id (a relay URL, a session id) never become part of a URL.
+ */
+export function doctorDocs(id: string): string | undefined {
+  const colon = id.indexOf(":");
+  const key = colon < 0 ? id : `${id.slice(0, colon)}:`;
+  const page = Object.hasOwn(CHECK_DOCS, key) ? CHECK_DOCS[key] : undefined;
+  return page ? `${DOCS_BASE}${page}` : undefined;
+}
+
 class Checks {
   readonly list: Check[] = [];
   add(id: string, status: CheckStatus, title: string, detail: string, fix?: string): Check {
-    const c: Check = { id, status, title, detail, ...(fix && status !== "ok" ? { fix } : {}) };
+    const docs = status !== "ok" ? doctorDocs(id) : undefined;
+    const c: Check = { id, status, title, detail, ...(fix && status !== "ok" ? { fix } : {}), ...(docs ? { docs } : {}) };
     this.list.push(c);
     return c;
   }
@@ -1200,6 +1264,7 @@ export function formatDoctor(r: DoctorResult): string {
   for (const x of r.checks) {
     lines.push(`${MARK[x.status]} ${x.title}: ${x.detail}`);
     if (x.fix) lines.push(`    ${x.status === "unknown" ? "to tell" : "fix"}: ${x.fix}`);
+    if (x.docs && x.status !== "ok") lines.push(`    see: ${x.docs}`);
   }
   if (r.dataFlow) lines.push("", ...formatDataFlow(r.dataFlow));
   lines.push("", `${r.summary.ok} ✓  ${r.summary.fail} ✗  ${r.summary.unknown} ?`);

@@ -1489,7 +1489,17 @@ export function sessionsText(peers: readonly PeerRow[]): string {
 const DOCTOR_MARK = { ok: '✓', fail: '✗', unknown: '?' } as const
 
 /**
- * `p2p doctor --json` as the person reads it: one line per check, its fix below. Every string is
+ * A check's `docs` link, shown only when it is a page of this repository's docs on main: the doctor
+ * builds them from a fixed table, and anything else (another `p2p` on PATH, say) is left out rather
+ * than put in front of the model.
+ */
+const DOCTOR_DOCS = /^https:\/\/github\.com\/ix-infrastructure\/Peer2Peer\/blob\/main\/[A-Za-z0-9_./-]+\.md(#[a-z0-9_-]+)?$/
+export function doctorDocsLink(docs: unknown): string | undefined {
+  return typeof docs === 'string' && docs.length <= 200 && !docs.includes('..') && DOCTOR_DOCS.test(docs) ? docs : undefined
+}
+
+/**
+ * `p2p doctor --json` as the person reads it: one line per check, its fix and docs link below. Every string is
  * made inert (names and labels in it were written by peers); `<placeholder>` survives as ‹placeholder›.
  */
 export function doctorText(r: DoctorResult): string {
@@ -1500,6 +1510,8 @@ export function doctorText(r: DoctorResult): string {
     const mark = DOCTOR_MARK[c.status] ?? '?'
     lines.push(`${mark} ${safe(c.title)}: ${safe(c.detail)}`)
     if (c.fix) lines.push(`    ${c.status === 'unknown' ? 'to tell' : 'fix'}: ${safe(c.fix)}`)
+    const docs = c.status === 'ok' ? undefined : doctorDocsLink(c.docs)
+    if (docs) lines.push(`    see: ${docs}`)
   }
   const n = r.summary ?? { ok: 0, fail: 0, unknown: 0 }
   lines.push(`${n.ok} ✓  ${n.fail} ✗  ${n.unknown} ?`)
