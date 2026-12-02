@@ -3483,11 +3483,14 @@ export const register: Register = on => {
     const S = await bindSess($, 'hook')
     if (!S || !isLive(S.run)) return next(e)
     const builtin = await next(e)
-    const listed = await refreshPeers(S, $)
-    const section = groupedSection(listed, socialOf(S.friendsInfo, S.circleList))
+    // Peers are read only after the built-in has run: a failure here keeps its listing as it is (and never
+    // runs it twice through the catch below). The section is ListAgents' own, so peer text is shown inert.
+    const section = await refreshPeers(S, $)
+      .then(listed => groupedSection(listed, socialOf(S.friendsInfo, S.circleList)))
+      .catch(() => '')
     if (section === '') return builtin
 
-    return { ...builtin, text: `${builtin.text ?? ''}${section}` }
+    return { ...builtin, text: builtin.text ? `${builtin.text}${section}` : section.replace(/^\n/, '') }
   }).catch(($, e, next) => next(e))
 
   on('command.describe', { command: 'peers' }, async ($, e, next) => {

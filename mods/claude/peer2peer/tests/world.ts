@@ -91,6 +91,8 @@ export type World = {
   notices: string[]
   toasts: string[]
   statuses: (string | undefined)[]
+  /** How many times the built-in /list-agents ran. */
+  listAgentsRuns: number
   localSends: string[]
   coreSends: string[]
   /** What core's SendMessage refused (a `to` with "@"). */
@@ -210,6 +212,7 @@ export function world(on: On, options: WorldOptions = {}): World {
     notices: [],
     toasts: [],
     statuses: [],
+    listAgentsRuns: 0,
     localSends: [],
     coreSends: [],
     trust: { users: [], circleMembers: [] },
@@ -271,7 +274,10 @@ export function world(on: On, options: WorldOptions = {}): World {
     return { value: { tool: `mcp__peer2peer__${e.name}` } }
   })
   on('command.run', { command: 'peers' }, () => ({ text: 'Local sessions: researcher [3fa9c1]' }))
-  on('command.run', { command: 'list-agents' }, () => ({ text: 'Other Claude sessions (1):\n  researcher [3fa9c1]' }))
+  on('command.run', { command: 'list-agents' }, () => {
+    w.listAgentsRuns++
+    return { text: 'Other Claude sessions (1):\n  researcher [3fa9c1]' }
+  })
   on('ui.status', (_$, e) => {
     w.statuses.push((e as { text?: string }).text)
 
