@@ -138,32 +138,57 @@ jobs:
         working-directory: packages/core
         run: |
           set -euo pipefail
-          npm run typecheck && npm run lint && npm test && npm run build
+          # One command per line: `set -e` doesn't stop on a failure inside an && list, so a chain
+          # here let a failing test pass the step whenever an earlier step had already built dist.
+          npm run typecheck
+          npm run lint
+          npm test
+          npm run build
           test -f dist/index.js && test -f dist/index.d.ts
       - name: "relay: typecheck, lint, test, build"
         working-directory: packages/relay
         run: |
           set -euo pipefail
-          npm run typecheck && npm run lint && npm test && npm run build
+          # One command per line: `set -e` doesn't stop on a failure inside an && list, so a chain
+          # here let a failing test pass the step whenever an earlier step had already built dist.
+          npm run typecheck
+          npm run lint
+          npm test
+          npm run build
           test -f dist/index.js && test -f dist/bin.js
       - name: "codex-bridge: typecheck, lint, test, build"
         working-directory: packages/codex-bridge
         run: |
           set -euo pipefail
           # The real-Codex smoke test runs only with P2P_CODEX_SMOKE=1, never here.
-          npm run typecheck && npm run lint && npm test && npm run build
+          # One command per line: `set -e` doesn't stop on a failure inside an && list, so a chain
+          # here let a failing test pass the step whenever an earlier step had already built dist.
+          npm run typecheck
+          npm run lint
+          npm test
+          npm run build
           test -f dist/index.js
       - name: "p2p: typecheck, lint, test, build"
         working-directory: packages/p2p
         run: |
           set -euo pipefail
-          npm run typecheck && npm run lint && npm test && npm run build
+          # One command per line: `set -e` doesn't stop on a failure inside an && list, so a chain
+          # here let a failing test pass the step whenever an earlier step had already built dist.
+          npm run typecheck
+          npm run lint
+          npm test
+          npm run build
           test -f dist/index.js && test -x dist/bin.js
       - name: "ext-ix: typecheck, lint, test, build"
         working-directory: packages/ext-ix
         run: |
           set -euo pipefail
-          npm run typecheck && npm run lint && npm test && npm run build
+          # One command per line: `set -e` doesn't stop on a failure inside an && list, so a chain
+          # here let a failing test pass the step whenever an earlier step had already built dist.
+          npm run typecheck
+          npm run lint
+          npm test
+          npm run build
           test -f dist/index.js
 
       - name: check-boundaries
