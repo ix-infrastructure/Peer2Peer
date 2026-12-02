@@ -2,7 +2,15 @@
 
 All five npm packages (`@peer2peer/core`, `relay`, `codex-bridge`, `cli` and `ext-ix`) and the Claude Code mod are released together and always carry the same version. [docs/releasing.md](docs/releasing.md) describes how a release is made.
 
-## Unreleased
+## 0.1.5
+
+A security release. `ws` is updated to fix a memory-exhaustion DoS that any client could aim at a relay (and a relay at a client). Also in it: a Codex bridge race that could hold every message, circle joins after an unblock, and a faster, harder-to-flood relay. Nothing changes on the wire. One clarification: when a send breaks a rate limit and is also malformed, a relay may now answer either `rate-limited` or `bad-envelope` (see docs/protocol.md, review log R-L1). 0.1.5 clients interoperate in both directions with 0.1.4 and 0.1.3, which the cross-version matrix checks.
+
+### Upgrade
+
+- **Relay operators: upgrade first.** The `ws` fix matters most on relays, which any client can reach. Use the relay installers once they're pinned to 0.1.5, or rebuild from the `v0.1.5` tag.
+- **Clients:** install with the one-line installers once they're pinned to 0.1.5, or `npm i -g @peer2peer/cli@0.1.5 @peer2peer/ext-ix@0.1.5`. The Claude Code mod ships matching copies of both. Each package depends on exactly `0.1.5` of the others.
+- **Codex users:** if Codex held every message from other people and refused every release until restarted, that was the rollout race. Upgrading fixes it.
 
 ### Security
 
