@@ -55,8 +55,6 @@ export const CLOSE_AUTH_FAILED = 4001;
 export const CLOSE_CERT_EXPIRED = 4003;
 
 const REQUEST_TIMEOUT_MS = 15_000;
-/** At most this many other caps are tried, one round trip each, when a relay refuses a send's cap. */
-const MAX_FALLBACK_CAPS = 3;
 /** How long a short command waits for a relay's closing frame on its way out (pre-release review L1). */
 export const CLOSE_WAIT_MS = 1000;
 
@@ -285,9 +283,11 @@ export interface SendTarget {
   /** The recipient's cap naming this relay; without one only `contact` goes, with PoW. */
   cap?: string;
   /**
-   * Other caps we hold for this relay, next best first: tried in turn when the relay refuses `cap`
-   * (`undeliverable`, which is also what a revoked cap gets), so one dead cap doesn't lose a send
-   * that a live one would carry (#127).
+   * Other caps we hold for this relay (each a different cap id), next best first. When the relay
+   * refuses `cap` with `undeliverable` (also what a revoked cap gets), the first of them is tried
+   * once, so one dead cap doesn't lose a send a live one would carry (#127). A second refusal
+   * means the cause isn't the cap (an unknown mailbox, a full store, a recipient not admitted),
+   * and every retry spends the relay's send budgets again: no further cap is tried.
    */
   fallback?: readonly string[];
 }
@@ -699,9 +699,9 @@ export class RelayPool {
           // From here the frame goes onto an open connection (request refuses a closed one first).
           written = conn.isOpen;
           let r = await conn.request(frame);
-          // A refused cap stored nothing: the next one we hold for this relay may still work.
-          for (const next of (t.fallback ?? []).slice(0, MAX_FALLBACK_CAPS)) {
-            if (r.t === "sent" || relayCode(r.code ?? r.t) !== "undeliverable") break;
+          // A refused cap stored nothing: one other cap we hold for this relay may still work.
+          const next = t.fallback?.find((c) => c !== frame.cap);
+          if (r.t !== "sent" && relayCode(r.code ?? r.t) === "undeliverable" && next !== undefined) {
             frame.cap = next;
             r = await conn.request(frame);
           }

@@ -14466,9 +14466,13 @@ async function stillAllowed(app, item, views = /* @__PURE__ */ new Map()) {
     if (!own.devices.includes(item.tdid)) return "refused";
     relays = orderRelays(own.head.relays, own.relays).slice(0, 3);
   }
-  const caps = await app.capsFor(to, item.kind);
+  const caps = await app.capChoicesFor(to, item.kind);
   const candidates = [.../* @__PURE__ */ new Set([...relays, ...item.targets.map((t2) => t2.relay)])];
-  const targets = candidates.filter((r) => caps.has(r)).slice(0, 3).map((r) => ({ relay: r, cap: caps.get(r) }));
+  const targets = candidates.filter((r) => (caps.get(r)?.length ?? 0) > 0).slice(0, 3).map((r) => {
+    const [cap2, ...rest] = caps.get(r);
+    const fallback = rest.slice(0, MAX_FALLBACK_CAPS);
+    return { relay: r, cap: cap2, ...fallback.length > 0 ? { fallback } : {} };
+  });
   return targets.length > 0 ? { targets } : "refused";
 }
 var OUTBOX_TTL_MS, OUTBOX_PER_RECIPIENT, OUTBOX_MAX, OUTBOX_MAX_BYTES, OUTBOX_RETRY_MS, OUTBOX_RETRY_MAX_MS, OUTBOX_RECIPIENT_BYTES, OUTBOX_ANSWERED, OUTBOX_WINDOW, OUTBOX_STUCK_MS, OUTBOX_RETRYABLE, backoff;
@@ -20828,7 +20832,7 @@ async function fetchChain(t2, userId, to, n, timeoutMs, progress, lookup2) {
   const j = await getJson(`${t2.http}/identity/${encodeURIComponent(userId)}/chain?to=${encodeURIComponent(to)}&n=${n}`, timeoutMs, progress, `${userId}'s identity history`, lookup2);
   return j ? strList(j.docs) : [];
 }
-var CLOSE_AUTH_FAILED, CLOSE_CERT_EXPIRED, REQUEST_TIMEOUT_MS, MAX_FALLBACK_CAPS, CLOSE_WAIT_MS, RelayConnection, handlerPool, BACKOFF_MS, MAX_SEND_RELAYS, KEEP_RETRY_MS, KEEP_RETRIES, DRAIN_HANDLER_GRACE_MS, RelayPool, MAX_HTTP_BODY_BYTES, strList, sleep2;
+var CLOSE_AUTH_FAILED, CLOSE_CERT_EXPIRED, REQUEST_TIMEOUT_MS, CLOSE_WAIT_MS, RelayConnection, handlerPool, BACKOFF_MS, MAX_SEND_RELAYS, KEEP_RETRY_MS, KEEP_RETRIES, DRAIN_HANDLER_GRACE_MS, RelayPool, MAX_HTTP_BODY_BYTES, strList, sleep2;
 var init_relay_client = __esm({
   "packages/p2p/src/relay-client.ts"() {
     "use strict";
@@ -20840,7 +20844,6 @@ var init_relay_client = __esm({
     CLOSE_AUTH_FAILED = 4001;
     CLOSE_CERT_EXPIRED = 4003;
     REQUEST_TIMEOUT_MS = 15e3;
-    MAX_FALLBACK_CAPS = 3;
     CLOSE_WAIT_MS = 1e3;
     RelayConnection = class {
       constructor(relay, transport, opts) {
@@ -21350,8 +21353,8 @@ var init_relay_client = __esm({
               }
               written = conn.isOpen;
               let r = await conn.request(frame);
-              for (const next of (t2.fallback ?? []).slice(0, MAX_FALLBACK_CAPS)) {
-                if (r.t === "sent" || relayCode(r.code ?? r.t) !== "undeliverable") break;
+              const next = t2.fallback?.find((c) => c !== frame.cap);
+              if (r.t !== "sent" && relayCode(r.code ?? r.t) === "undeliverable" && next !== void 0) {
                 frame.cap = next;
                 r = await conn.request(frame);
               }
@@ -29801,7 +29804,7 @@ function lockLogger(p) {
     if (waitedMs >= 10 || heldMs >= 50) debug(p, `lock ${basename6(dir)}: waited ${waitedMs}ms (${attempts2} tries), held ${heldMs}ms`);
   };
 }
-var DEVICE_INFO_EVERY_MS, DEVICE_INFO_RETRY_MS, ADMIT_KEEP_MS, CIRCLE_PUSH_MAX_VERSIONS, CIRCLE_PUSH_MAX_BYTES, RENEW_CERT_WITHIN_SEC, CLOSE_GRACE_MS, FETCHED_SLACK_MS, REPUBLISH_DOC_WITHIN_SEC, CAP_PRIORITY, firstCaps, App, TRANSIENT_PUBLISH_CODES;
+var DEVICE_INFO_EVERY_MS, DEVICE_INFO_RETRY_MS, ADMIT_KEEP_MS, CIRCLE_PUSH_MAX_VERSIONS, CIRCLE_PUSH_MAX_BYTES, RENEW_CERT_WITHIN_SEC, CLOSE_GRACE_MS, FETCHED_SLACK_MS, REPUBLISH_DOC_WITHIN_SEC, CAP_PRIORITY, MAX_FALLBACK_CAPS, firstCaps, App, TRANSIENT_PUBLISH_CODES;
 var init_app = __esm({
   "packages/p2p/src/app.ts"() {
     "use strict";
@@ -29830,6 +29833,7 @@ var init_app = __esm({
     FETCHED_SLACK_MS = 5e3;
     REPUBLISH_DOC_WITHIN_SEC = 7 * 86400;
     CAP_PRIORITY = (c) => c.kinds[0] === "*" ? 0 : 1;
+    MAX_FALLBACK_CAPS = 3;
     firstCaps = (targets) => targets.map((t2) => ({ relay: t2.relay, ...t2.cap !== void 0 ? { cap: t2.cap } : {} }));
     App = class {
       /** The person's front end vouched for this command (P2P_PERSON_TOKEN, checked once and removed: projects.ts). */
@@ -30797,13 +30801,16 @@ var init_app = __esm({
         const usable = cands.filter((c) => c.exp > now + 60 && capAllowsKind(c.kinds, kind)).sort((a, b) => CAP_PRIORITY(a) - CAP_PRIORITY(b) || b.exp - a.exp);
         const out = /* @__PURE__ */ new Map();
         for (const c of usable) {
+          const id2 = capPeek(c.jws)?.capid ?? c.jws;
           for (const r of c.relays) {
-            const list = out.get(r) ?? [];
-            if (!list.includes(c.jws)) list.push(c.jws);
-            out.set(r, list);
+            const e = out.get(r) ?? { jws: [], ids: /* @__PURE__ */ new Set() };
+            if (e.ids.has(id2)) continue;
+            e.ids.add(id2);
+            e.jws.push(c.jws);
+            out.set(r, e);
           }
         }
-        return out;
+        return new Map([...out].map(([r, e]) => [r, e.jws]));
       }
       /** Records a cap this device issued, so it can be revoked later (§5.3). */
       async recordIssued(capJws) {
@@ -30872,7 +30879,8 @@ var init_app = __esm({
         const seqs = ready.length > 0 ? await this.state.nextSeqs(session.own, session.sid, ready.length) : [];
         if (opts.beforeSend && ready.length > 0) await opts.beforeSend(ready.map((r, i) => ({ did: r.d, seq: seqs[i] })));
         const targets = relays.map((r) => {
-          const [cap2, ...fallback] = caps.get(r) ?? [];
+          const [cap2, ...rest] = caps.get(r) ?? [];
+          const fallback = rest.slice(0, MAX_FALLBACK_CAPS);
           return { relay: r, cap: cap2, ...fallback.length > 0 ? { fallback } : {} };
         }).filter((t2) => t2.cap !== void 0 || kind === "contact");
         const outgoing = [];

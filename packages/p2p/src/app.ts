@@ -176,6 +176,9 @@ export interface Delivery {
 
 const CAP_PRIORITY = (c: { kinds: string[] }) => (c.kinds[0] === "*" ? 0 : 1);
 
+/** At most this many other caps ride along with a send target (relay-client.ts SendTarget.fallback). */
+export const MAX_FALLBACK_CAPS = 3;
+
 /** Send targets as stored and reported (the outbox, `unsent`): each relay's best cap, without the fallbacks. */
 const firstCaps = (targets: readonly SendTarget[]): { relay: string; cap?: string }[] => targets.map((t) => ({ relay: t.relay, ...(t.cap !== undefined ? { cap: t.cap } : {}) }));
 
@@ -1305,15 +1308,19 @@ export class App {
       if (p && p.iss === to && (p.sub === "*" || p.sub === this.userId)) cands.push({ jws: j, relays: p.relays, kinds: p.kinds, exp: p.exp });
     }
     const usable = cands.filter((c) => c.exp > now + 60 && capAllowsKind(c.kinds, kind)).sort((a, b) => CAP_PRIORITY(a) - CAP_PRIORITY(b) || b.exp - a.exp);
-    const out = new Map<string, string[]>();
+    // One entry per cap id: the same cap held twice (say, as held and as a join cap) is no fallback.
+    const out = new Map<string, { jws: string[]; ids: Set<string> }>();
     for (const c of usable) {
+      const id = capPeek(c.jws)?.capid ?? c.jws;
       for (const r of c.relays) {
-        const list = out.get(r) ?? [];
-        if (!list.includes(c.jws)) list.push(c.jws);
-        out.set(r, list);
+        const e = out.get(r) ?? { jws: [], ids: new Set<string>() };
+        if (e.ids.has(id)) continue;
+        e.ids.add(id);
+        e.jws.push(c.jws);
+        out.set(r, e);
       }
     }
-    return out;
+    return new Map([...out].map(([r, e]) => [r, e.jws]));
   }
 
   /** Records a cap this device issued, so it can be revoked later (§5.3). */
@@ -1418,7 +1425,8 @@ export class App {
     if (opts.beforeSend && ready.length > 0) await opts.beforeSend(ready.map((r, i) => ({ did: r.d, seq: seqs[i] })));
     const targets: SendTarget[] = relays
       .map((r) => {
-        const [cap, ...fallback] = caps.get(r) ?? [];
+        const [cap, ...rest] = caps.get(r) ?? [];
+        const fallback = rest.slice(0, MAX_FALLBACK_CAPS);
         return { relay: r, cap, ...(fallback.length > 0 ? { fallback } : {}) };
       })
       .filter((t) => t.cap !== undefined || kind === "contact");
