@@ -321,6 +321,8 @@ export class SqliteStore implements Store {
   private watchdog?: NodeJS.Timeout;
   /** When the worker last reported a completed checkpoint (wall-clock ms). */
   private lastCheckpointAt: number;
+  /** When the worker last made real progress (lastCheckpointAt also moves while a backup excuses it). */
+  private lastProgressAt: number;
   /** True while SQLite's in-commit autocheckpoint is back on (no healthy worker). */
   private autocheckpointOn = true;
   /** Bytes across every invite: the sum of `invite_iss`, kept by issAdd (a counter read, not a scan of the blobs). */
@@ -336,6 +338,7 @@ export class SqliteStore implements Store {
     this.path = path;
     this.opts = opts;
     this.lastCheckpointAt = this.now();
+    this.lastProgressAt = this.lastCheckpointAt;
     if (path !== ":memory:" && opts.backgroundCheckpoint !== false) {
       this.startCheckpointer();
       const every = Math.max(50, Math.min(1000, Math.floor((opts.checkpointWatchdogMs ?? CHECKPOINT_WATCHDOG_MS) / 3)));
@@ -1075,6 +1078,7 @@ export class SqliteStore implements Store {
     });
     w.unref();
     this.lastCheckpointAt = this.now();
+    this.lastProgressAt = this.lastCheckpointAt;
     let prev: { log: number; checkpointed: number } | undefined;
     w.on("message", (m: { t?: string; ok?: boolean; busy?: number; log?: number; checkpointed?: number }) => {
       if (m?.t !== "ckpt" || this.checkpointer !== w) return;
@@ -1091,6 +1095,7 @@ export class SqliteStore implements Store {
       prev = { log, checkpointed };
       if (progress) {
         this.lastCheckpointAt = this.now();
+        this.lastProgressAt = this.lastCheckpointAt;
         // Hand checkpoints back to the worker only while the WAL is in bounds.
         if (this.walBytes() <= (this.opts.walLimitBytes ?? WAL_LIMIT_BYTES)) this.setAutocheckpoint(false);
       }
@@ -1155,12 +1160,16 @@ export class SqliteStore implements Store {
     const stalledMs = this.now() - this.lastCheckpointAt;
     const wal = this.walBytes();
     const stalled = !this.checkpointer || stalledMs > (this.opts.checkpointWatchdogMs ?? CHECKPOINT_WATCHDOG_MS);
-    if (this.checkpointer && (stalled || wal > limit) && this.backupRunning()) {
+    if (this.checkpointer && this.backupRunning()) {
       // Held back by a backup's snapshot, not stalled: the worker keeps running and copies the
-      // grown WAL off the main thread once the backup lets go. The time the backup held it is
-      // excused, so the worker gets a full window after that.
+      // grown WAL off the main thread once the backup lets go. All the time the marker is in
+      // force is excused, at every check (not only once it looks stalled), so when the backup
+      // ends the worker gets a full window from the last check, whatever the timing.
       this.lastCheckpointAt = this.now();
-      this.warnOnce("relay checkpoints held back by a running backup; the checkpoint worker catches up when it ends", { stalledMs, walBytes: wal });
+      const heldMs = this.now() - this.lastProgressAt;
+      if (heldMs > (this.opts.checkpointWatchdogMs ?? CHECKPOINT_WATCHDOG_MS) || wal > limit) {
+        this.warnOnce("relay checkpoints held back by a running backup; the checkpoint worker catches up when it ends", { stalledMs: heldMs, walBytes: wal });
+      }
       return;
     }
     if (stalled) {
