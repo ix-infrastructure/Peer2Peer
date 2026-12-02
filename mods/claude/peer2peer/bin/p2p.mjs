@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// @peer2peer/core 0.1.4 b000a711d34f9167
+// @peer2peer/core 0.1.4 7cfbfde8fa52e611
 import { createRequire as __p2pCreateRequire } from "node:module";
 const require = __p2pCreateRequire(import.meta.url);
 var __create = Object.create;
@@ -11080,15 +11080,16 @@ async function refreshIdentity(store2, userId, fetch2, opts = {}) {
   const maxDocs = opts.maxDocs ?? MAX_REFRESH_DOCS;
   const budgetMs = opts.budgetMs ?? REFRESH_BUDGET_MS;
   const checkMs = opts.checkMs ?? budgetMs;
+  const clock = opts.clock ?? (() => performance.now());
   let examined = 0;
   const begin2 = () => {
-    sectionStart = Date.now();
+    sectionStart = clock();
   };
   const end = () => {
-    cpuMs += Date.now() - sectionStart;
+    cpuMs += clock() - sectionStart;
   };
   const overBudget = () => {
-    if (!exhausted && cpuMs + (Date.now() - sectionStart) > budgetMs)
+    if (!exhausted && cpuMs + (clock() - sectionStart) > budgetMs)
       exhausted = true;
     return exhausted;
   };
@@ -11112,7 +11113,7 @@ async function refreshIdentity(store2, userId, fetch2, opts = {}) {
   const sentBy = /* @__PURE__ */ new Map();
   let wanted = /* @__PURE__ */ new Set();
   const admit = (list, keep, quota, walk = false, shareMs = Infinity, relay) => {
-    const t0 = performance.now();
+    const t0 = clock();
     if (walk && list.length > keep)
       return { docs: [], cut: false, used: 0, ms: 0, unchecked: [] };
     const sent = relay === void 0 ? void 0 : sentBy.get(relay) ?? sentBy.set(relay, /* @__PURE__ */ new Set()).get(relay);
@@ -11140,7 +11141,7 @@ async function refreshIdentity(store2, userId, fetch2, opts = {}) {
     for (const { j, h } of claimed) {
       if (out.length >= keep)
         break;
-      if (used >= quota || !walk && overDocs() || used > 0 && performance.now() - t0 > shareMs) {
+      if (used >= quota || !walk && overDocs() || used > 0 && clock() - t0 > shareMs) {
         cut = true;
         if (walk && wanted.has(h)) {
           used++;
@@ -11176,7 +11177,7 @@ async function refreshIdentity(store2, userId, fetch2, opts = {}) {
       }
     }
     const unchecked = walk ? sorted.filter((x) => !checked.has(x.h)).map((x) => x.h) : [];
-    return { docs: out, cut, used, ms: performance.now() - t0, unchecked };
+    return { docs: out, cut, used, ms: clock() - t0, unchecked };
   };
   const accepted = [];
   const rejected = /* @__PURE__ */ new Set();
@@ -14475,9 +14476,13 @@ async function stillAllowed(app, item, views = /* @__PURE__ */ new Map()) {
     if (!own.devices.includes(item.tdid)) return "refused";
     relays = orderRelays(own.head.relays, own.relays).slice(0, 3);
   }
-  const caps = await app.capsFor(to, item.kind);
+  const caps = await app.capChoicesFor(to, item.kind);
   const candidates = [.../* @__PURE__ */ new Set([...relays, ...item.targets.map((t2) => t2.relay)])];
-  const targets = candidates.filter((r) => caps.has(r)).slice(0, 3).map((r) => ({ relay: r, cap: caps.get(r) }));
+  const targets = candidates.filter((r) => (caps.get(r)?.length ?? 0) > 0).slice(0, 3).map((r) => {
+    const [cap2, ...rest] = caps.get(r);
+    const fallback = rest.slice(0, MAX_FALLBACK_CAPS);
+    return { relay: r, cap: cap2, ...fallback.length > 0 ? { fallback } : {} };
+  });
   return targets.length > 0 ? { targets } : "refused";
 }
 var OUTBOX_TTL_MS, OUTBOX_PER_RECIPIENT, OUTBOX_MAX, OUTBOX_MAX_BYTES, OUTBOX_RETRY_MS, OUTBOX_RETRY_MAX_MS, OUTBOX_RECIPIENT_BYTES, OUTBOX_ANSWERED, OUTBOX_WINDOW, OUTBOX_STUCK_MS, OUTBOX_RETRYABLE, backoff;
@@ -17001,6 +17006,7 @@ var require_constants = __commonJS({
 var require_buffer_util = __commonJS({
   "packages/p2p/node_modules/ws/lib/buffer-util.js"(exports, module) {
     "use strict";
+    var { websocketMask, websocketUnmask } = __require("http");
     var { EMPTY_BUFFER: EMPTY_BUFFER2 } = require_constants();
     var FastBuffer = Buffer[Symbol.species];
     function concat2(list, totalLength) {
@@ -17055,7 +17061,16 @@ var require_buffer_util = __commonJS({
       toBuffer,
       unmask: _unmask
     };
-    if (!process.env.WS_NO_BUFFER_UTIL) {
+    if (websocketMask) {
+      module.exports.mask = function(source, mask, output, offset, length) {
+        if (length < 24) _mask(source, mask, output, offset, length);
+        else websocketMask(source, mask, output, offset, length);
+      };
+      module.exports.unmask = function(buffer, mask) {
+        if (buffer.length < 24) _unmask(buffer, mask);
+        else websocketUnmask(buffer, mask);
+      };
+    } else if (!process.env.WS_NO_BUFFER_UTIL) {
       try {
         const bufferUtil = __require("bufferutil");
         module.exports.mask = function(source, mask, output, offset, length) {
@@ -18118,6 +18133,7 @@ var require_receiver = __commonJS({
             unmask(data, this._mask);
           }
         }
+        this._mask = void 0;
         if (this._opcode > 7) {
           this.controlMessage(data, cb);
           return;
@@ -18450,12 +18466,15 @@ var require_sender = __commonJS({
           target[2] = target[3] = 0;
           target.writeUIntBE(dataLength, 4, 6);
         }
-        if (!options.mask) return [target, data];
+        if (!options.mask) {
+          return dataLength ? [target, data] : [target];
+        }
         target[1] |= 128;
         target[offset - 4] = mask[0];
         target[offset - 3] = mask[1];
         target[offset - 2] = mask[2];
         target[offset - 1] = mask[3];
+        if (!dataLength) return [target];
         if (skipMasking) return [target, data];
         if (merge) {
           applyMask(data, mask, target, offset, dataLength);
@@ -19212,6 +19231,7 @@ var require_websocket = __commonJS({
     var https = __require("https");
     var http = __require("http");
     var net = __require("net");
+    var querystring = __require("querystring");
     var tls = __require("tls");
     var { randomBytes: randomBytes18, createHash: createHash12 } = __require("crypto");
     var { Duplex, Readable } = __require("stream");
@@ -19290,12 +19310,17 @@ var require_websocket = __commonJS({
               protocols = [protocols];
             }
           }
-          initAsClient(this, address, protocols, options);
+          options = initAsClient(this, address, protocols, options);
         } else {
-          this._autoPong = options.autoPong;
-          this._closeTimeout = options.closeTimeout;
           this._isServer = true;
         }
+        if (options.autoPong) {
+          this._autoPong = true;
+          this._autoPongComplete = () => autoPongComplete(this);
+          this._pendingAutoPongs = 0;
+          this._maxPendingAutoPongs = options.maxPendingAutoPongs | 0;
+        }
+        this._closeTimeout = options.closeTimeout;
       }
       /**
        * For historical reasons, the custom "nodebuffer" type is used by the default
@@ -19706,6 +19731,7 @@ var require_websocket = __commonJS({
         maxBufferedChunks: 256 * 1024,
         maxFragments: 16 * 1024,
         maxPayload: 100 * 1024 * 1024,
+        maxPendingAutoPongs: 60,
         skipUTF8Validation: false,
         perMessageDeflate: true,
         followRedirects: false,
@@ -19721,8 +19747,6 @@ var require_websocket = __commonJS({
         path: void 0,
         port: void 0
       };
-      websocket._autoPong = opts.autoPong;
-      websocket._closeTimeout = opts.closeTimeout;
       if (!protocolVersions.includes(opts.protocolVersion)) {
         throw new RangeError(
           `Unsupported protocol version: ${opts.protocolVersion} (supported versions: ${protocolVersions.join(", ")})`
@@ -19738,10 +19762,9 @@ var require_websocket = __commonJS({
           throw new SyntaxError(`Invalid URL: ${address}`);
         }
       }
-      if (parsedUrl.protocol === "http:") {
-        parsedUrl.protocol = "ws:";
-      } else if (parsedUrl.protocol === "https:") {
-        parsedUrl.protocol = "wss:";
+      if (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:") {
+        parsedUrl = new URL2(parsedUrl);
+        parsedUrl.protocol = parsedUrl.protocol === "http:" ? "ws:" : "wss:";
       }
       websocket._url = parsedUrl.href;
       const isSecure = parsedUrl.protocol === "wss:";
@@ -19810,12 +19833,19 @@ var require_websocket = __commonJS({
         }
       }
       if (parsedUrl.username || parsedUrl.password) {
-        opts.auth = `${parsedUrl.username}:${parsedUrl.password}`;
+        const username = querystring.unescape(parsedUrl.username);
+        const password = querystring.unescape(parsedUrl.password);
+        opts.auth = `${username}:${password}`;
       }
       if (isIpcUrl) {
-        const parts = opts.path.split(":");
-        opts.socketPath = parts[0];
-        opts.path = parts[1];
+        const i = opts.path.indexOf(":");
+        if (i === -1) {
+          opts.socketPath = opts.path;
+          opts.path = "";
+        } else {
+          opts.socketPath = opts.path.slice(0, i);
+          opts.path = opts.path.slice(i + 1);
+        }
       }
       let req;
       if (opts.followRedirects) {
@@ -19959,6 +19989,7 @@ var require_websocket = __commonJS({
       } else {
         req.end();
       }
+      return opts;
     }
     function emitErrorAndClose(websocket, err) {
       websocket._readyState = WebSocket2.CLOSING;
@@ -20010,8 +20041,13 @@ var require_websocket = __commonJS({
     function receiverOnConclude(code2, reason) {
       const websocket = this[kWebSocket];
       websocket._closeFrameReceived = true;
-      websocket._closeMessage = reason;
       websocket._closeCode = code2;
+      if (reason.length === 0) {
+        websocket._closeMessage = EMPTY_BUFFER2;
+      } else {
+        websocket._closeMessage = Buffer.allocUnsafeSlow(reason.length);
+        websocket._closeMessage.set(reason);
+      }
       if (websocket._socket[kWebSocket] === void 0) return;
       websocket._socket.removeListener("data", socketOnData);
       process.nextTick(resume, websocket._socket);
@@ -20042,8 +20078,18 @@ var require_websocket = __commonJS({
     }
     function receiverOnPing(data) {
       const websocket = this[kWebSocket];
-      if (websocket._autoPong) websocket.pong(data, !this._isServer, NOOP);
+      if (websocket._autoPong && websocket.readyState === WebSocket2.OPEN) {
+        if (websocket._maxPendingAutoPongs > 0 && websocket._pendingAutoPongs >= websocket._maxPendingAutoPongs) {
+          websocket.terminate();
+        } else {
+          websocket._pendingAutoPongs++;
+          websocket.pong(data, !this._isServer, websocket._autoPongComplete);
+        }
+      }
       websocket.emit("ping", data);
+    }
+    function autoPongComplete(websocket) {
+      websocket._pendingAutoPongs--;
     }
     function receiverOnPong(data) {
       this[kWebSocket].emit("pong", data);
@@ -20298,6 +20344,8 @@ var require_websocket_server = __commonJS({
        *     fragments
        * @param {Number} [options.maxPayload=104857600] The maximum allowed message
        *     size
+       * @param {Number} [options.maxPendingAutoPongs=60] The maximum number of
+       *     pending automatic pongs
        * @param {Boolean} [options.noServer=false] Enable no server mode
        * @param {String} [options.path] Accept only connections matching this path
        * @param {(Boolean|Object)} [options.perMessageDeflate=false] Enable/disable
@@ -20320,6 +20368,7 @@ var require_websocket_server = __commonJS({
           maxBufferedChunks: 256 * 1024,
           maxFragments: 16 * 1024,
           maxPayload: 100 * 1024 * 1024,
+          maxPendingAutoPongs: 60,
           skipUTF8Validation: false,
           perMessageDeflate: false,
           handleProtocols: null,
@@ -21357,7 +21406,12 @@ var init_relay_client = __esm({
                 debug(this.opts.progress, `proof of work for ${t2.relay}: ${Date.now() - t0}ms`);
               }
               written = conn.isOpen;
-              const r = await conn.request(frame);
+              let r = await conn.request(frame);
+              const next = t2.fallback?.find((c) => c !== frame.cap);
+              if (r.t !== "sent" && relayCode(r.code ?? r.t) === "undeliverable" && next !== void 0) {
+                frame.cap = next;
+                r = await conn.request(frame);
+              }
               if (r.t === "sent") res.sent.push(t2.relay);
               else res.errors.push({ relay: t2.relay, code: relayCode(r.code ?? r.t), written: true });
             } catch (e) {
@@ -27536,7 +27590,8 @@ async function joinCircle(app, input, opts = {}) {
   const exp = await exportCircle(app, cid);
   if (exp) await sendSync(app, { circles: [exp] });
   if (!delivered.some((d) => d.relays.length > 0) && targets.length > 0) {
-    throw new CliError("undelivered", "joined locally, but the join was delivered via 0 relays: the owner doesn't know yet", { cid });
+    const codes = [...new Set(delivered.flatMap((d) => (d.errors ?? []).map((e) => e.code)))];
+    throw new CliError("undelivered", `joined locally, but the join was delivered via 0 relays${codes.length ? ` (${codes.join(", ")})` : ""}: the owner doesn't know yet`, { cid });
   }
   return {
     ...base,
@@ -29803,7 +29858,7 @@ function lockLogger(p) {
     if (waitedMs >= 10 || heldMs >= 50) debug(p, `lock ${basename6(dir)}: waited ${waitedMs}ms (${attempts2} tries), held ${heldMs}ms`);
   };
 }
-var DEVICE_INFO_EVERY_MS, DEVICE_INFO_RETRY_MS, ADMIT_KEEP_MS, CIRCLE_PUSH_MAX_VERSIONS, CIRCLE_PUSH_MAX_BYTES, RENEW_CERT_WITHIN_SEC, CLOSE_GRACE_MS, FETCHED_SLACK_MS, REPUBLISH_DOC_WITHIN_SEC, CAP_PRIORITY, App, TRANSIENT_PUBLISH_CODES;
+var DEVICE_INFO_EVERY_MS, DEVICE_INFO_RETRY_MS, ADMIT_KEEP_MS, CIRCLE_PUSH_MAX_VERSIONS, CIRCLE_PUSH_MAX_BYTES, RENEW_CERT_WITHIN_SEC, CLOSE_GRACE_MS, FETCHED_SLACK_MS, REPUBLISH_DOC_WITHIN_SEC, CAP_PRIORITY, MAX_FALLBACK_CAPS, firstCaps, App, TRANSIENT_PUBLISH_CODES;
 var init_app = __esm({
   "packages/p2p/src/app.ts"() {
     "use strict";
@@ -29832,6 +29887,8 @@ var init_app = __esm({
     FETCHED_SLACK_MS = 5e3;
     REPUBLISH_DOC_WITHIN_SEC = 7 * 86400;
     CAP_PRIORITY = (c) => c.kinds[0] === "*" ? 0 : 1;
+    MAX_FALLBACK_CAPS = 3;
+    firstCaps = (targets) => targets.map((t2) => ({ relay: t2.relay, ...t2.cap !== void 0 ? { cap: t2.cap } : {} }));
     App = class {
       /** The person's front end vouched for this command (P2P_PERSON_TOKEN, checked once and removed: projects.ts). */
       front = false;
@@ -30765,6 +30822,14 @@ var init_app = __esm({
       }
       /** Caps we hold that let us reach `to` with `kind`, by relay (best first). */
       async capsFor(to, kind, extra = []) {
+        return new Map([...await this.capChoicesFor(to, kind, extra)].map(([r, caps]) => [r, caps[0]]));
+      }
+      /**
+       * Every cap we hold that lets us reach `to` with `kind`, by relay, best first. The best one can be
+       * dead at the relay while a later one works: a friend cap revoked by a block (an unblock issues no
+       * new one) next to a co-member's join cap, and the order between them is only their expiry (#127).
+       */
+      async capChoicesFor(to, kind, extra = []) {
         const now = nowSec();
         const cands = [];
         if (to === this.userId) {
@@ -30789,8 +30854,17 @@ var init_app = __esm({
         }
         const usable = cands.filter((c) => c.exp > now + 60 && capAllowsKind(c.kinds, kind)).sort((a, b) => CAP_PRIORITY(a) - CAP_PRIORITY(b) || b.exp - a.exp);
         const out = /* @__PURE__ */ new Map();
-        for (const c of usable) for (const r of c.relays) if (!out.has(r)) out.set(r, c.jws);
-        return out;
+        for (const c of usable) {
+          const id2 = capPeek(c.jws)?.capid ?? c.jws;
+          for (const r of c.relays) {
+            const e = out.get(r) ?? { jws: [], ids: /* @__PURE__ */ new Set() };
+            if (e.ids.has(id2)) continue;
+            e.ids.add(id2);
+            e.jws.push(c.jws);
+            out.set(r, e);
+          }
+        }
+        return new Map([...out].map(([r, e]) => [r, e.jws]));
       }
       /** Records a cap this device issued, so it can be revoked later (§5.3). */
       async recordIssued(capJws) {
@@ -30823,7 +30897,7 @@ var init_app = __esm({
         for (const [i, res] of results.entries()) {
           for (const r of res.sent) sentVia.add(r);
           for (const e of res.errors) errors.push({ did: outgoing[i].d, relay: e.relay, code: e.code, ...e.written ? { written: true } : {} });
-          if (res.sent.length === 0) unsent.push({ did: outgoing[i].d, env: outgoing[i].env, targets, codes: res.errors.map((e) => e.code) });
+          if (res.sent.length === 0) unsent.push({ did: outgoing[i].d, env: outgoing[i].env, targets: firstCaps(targets), codes: res.errors.map((e) => e.code) });
         }
         return { userId: to, devices: sealed, relays: [...sentVia], ...errors.length > 0 ? { errors } : {}, ...unsent.length > 0 ? { unsent } : {} };
       }
@@ -30833,14 +30907,14 @@ var init_app = __esm({
        */
       async seal(to, kind, session, plaintext, opts = {}) {
         const { targets, outgoing } = await this.sealCopies(to, kind, session, plaintext, opts);
-        return outgoing.map(({ d, env }) => ({ did: d, env, targets }));
+        return outgoing.map(({ d, env }) => ({ did: d, env, targets: firstCaps(targets) }));
       }
       async sealCopies(to, kind, session, plaintext, opts) {
         const view = to === this.userId ? await this.ownView() : await this.viewFor(to, { refresh: opts.refresh, hint: opts.hint });
         if (!view) throw new CliError("unknown_user", `no identity document for ${to}: can't find their devices or relays`);
         const devices2 = view.devices.filter((d) => (to !== this.userId || d !== this.did || opts.onlyDevices?.includes(d) === true) && (!opts.onlyDevices || opts.onlyDevices.includes(d)));
         const relays = orderRelays(view.head.relays, view.relays).slice(0, 3);
-        const caps = await this.capsFor(to, kind, opts.extraCaps);
+        const caps = await this.capChoicesFor(to, kind, opts.extraCaps);
         const resolveCert = storeCertResolver(this.store);
         const errors = [];
         const ready = [];
@@ -30858,7 +30932,11 @@ var init_app = __esm({
         }
         const seqs = ready.length > 0 ? await this.state.nextSeqs(session.own, session.sid, ready.length) : [];
         if (opts.beforeSend && ready.length > 0) await opts.beforeSend(ready.map((r, i) => ({ did: r.d, seq: seqs[i] })));
-        const targets = relays.map((r) => ({ relay: r, cap: caps.get(r) })).filter((t2) => t2.cap !== void 0 || kind === "contact");
+        const targets = relays.map((r) => {
+          const [cap2, ...rest] = caps.get(r) ?? [];
+          const fallback = rest.slice(0, MAX_FALLBACK_CAPS);
+          return { relay: r, cap: cap2, ...fallback.length > 0 ? { fallback } : {} };
+        }).filter((t2) => t2.cap !== void 0 || kind === "contact");
         const outgoing = [];
         for (const [i, { d, kpk }] of ready.entries()) {
           const env = sealEnvelopeV3({
@@ -35842,6 +35920,7 @@ var RolloutReader = class {
   untrusted;
   ever = /* @__PURE__ */ new Set();
   typed = 0;
+  reading = Promise.resolve();
   constructor(codexHome, threadId, now = Date.now) {
     this.codexHome = codexHome;
     this.threadId = threadId;
@@ -35852,7 +35931,17 @@ var RolloutReader = class {
     this.last = { mode: {}, seq: this.seq, untrusted: this.untrusted };
     return this.last;
   }
-  async refresh() {
+  /**
+   * One read at a time: callers overlap (a tool call, an incoming message, a release request), and two
+   * reads from the same offset would count every line twice and leave the offset past the file's end.
+   * Each caller waits for the read before it, then reads whatever is new since.
+   */
+  refresh() {
+    const next = this.reading.then(() => this.readNew());
+    this.reading = next.catch(() => null);
+    return next;
+  }
+  async readNew() {
     if (this.untrusted)
       return this.last;
     if (!this.path) {

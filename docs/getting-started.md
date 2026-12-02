@@ -91,6 +91,8 @@ Your **24-word recovery phrase** is the only way to recover your identity if you
 
 Either way, copy the words somewhere offline (a password manager or paper), then delete the file. Never paste the phrase into an agent, a chat or a pipe.
 
+To keep your device and identity keys in your operating system's keychain instead of local files, see the [OS keychain guide](keychain.md) first.
+
 **Ix is optional and recommended; Peer2Peer never installs it for you.** [Ix](https://github.com/ix-infrastructure/Ix) is a local code graph. With it, Peer2Peer can flag when a peer's session works on code that overlaps yours, show a change's blast radius, and keep your sessions' context as local graph memory, all on your machine. When Ix isn't installed, `p2p setup` in your terminal explains this and asks `Install Ix? [y/N]` (default No). A yes prints the install command for you to run yourself, then `p2p setup --ix` turns on the Ix extension. A no is remembered, and `p2p setup --ix` asks again. Setup never offers Ix with `--json`, in CI, or inside an agent's session. Your agent may suggest Ix once, but installing is your decision and your action.
 
 **Keep your agents out of your keys: their sandbox, offered once.** Your agents run as you, so unless their own sandbox says otherwise they can read `~/.p2p` (`P2P_HOME`), where your identity key and person token live. Peer2Peer's checks stop an agent that runs `p2p`; only the OS sandbox stops one that reads those files directly. So when you run `p2p setup` in your terminal (and after `p2p codex install --write`), it asks about each installed agent on its own: what changes, how to undo it, exactly what it would add to that agent's config, then the question (default Yes):

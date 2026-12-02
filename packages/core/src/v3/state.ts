@@ -357,6 +357,13 @@ export async function refreshIdentity(
      */
     checkMs?: number;
     /**
+     * #125: the monotonic clock (milliseconds) the work bounds are metered with. Default
+     * `performance.now`. Tests pass a clock that advances by a fixed amount per read, so a given amount
+     * of work always counts as the same time, on any runner and under any load: a slower machine is then
+     * modelled exactly, instead of depending on how busy the test machine happens to be.
+     */
+    clock?: () => number;
+    /**
      * #78: `userId` is the refreshing client's own identity. A complete refresh answered by a majority then
      * keeps the pending heads a relay that didn't answer sent (with only those senders): the owner's view
      * never uses pending heads (re-review N1), and its strict refresh won't build below one while the relay
@@ -377,16 +384,17 @@ export async function refreshIdentity(
   const maxDocs = opts.maxDocs ?? MAX_REFRESH_DOCS;
   const budgetMs = opts.budgetMs ?? REFRESH_BUDGET_MS;
   const checkMs = opts.checkMs ?? budgetMs;
+  const clock = opts.clock ?? (() => performance.now());
   let examined = 0;
   const begin = () => {
-    sectionStart = Date.now();
+    sectionStart = clock();
   };
   const end = () => {
-    cpuMs += Date.now() - sectionStart;
+    cpuMs += clock() - sectionStart;
   };
   /** CPU and chain work: stops admission and placement. */
   const overBudget = () => {
-    if (!exhausted && cpuMs + (Date.now() - sectionStart) > budgetMs) exhausted = true;
+    if (!exhausted && cpuMs + (clock() - sectionStart) > budgetMs) exhausted = true;
     return exhausted;
   };
   /** The document cap: stops admission only, so admitted documents are still placed. */
@@ -429,7 +437,7 @@ export async function refreshIdentity(
     shareMs = Infinity,
     relay?: string,
   ): { docs: VerifiedIdentityDoc[]; cut: boolean; used: number; ms: number; unchecked: string[] } => {
-    const t0 = performance.now();
+    const t0 = clock();
     // An answer to a chain request longer than the request asks for (an honest relay never sends one):
     // dropped before any decoding (#65 review L2).
     if (walk && list.length > keep) return { docs: [], cut: false, used: 0, ms: 0, unchecked: [] };
@@ -471,7 +479,7 @@ export async function refreshIdentity(
       // the walk has its own document allowance instead. Checking time is each relay's own share too, in the
       // tips phase and in the walk (never one budget for all: a slow machine spending it on hostile relays'
       // junk would starve the honest relay checked last). At least one check per relay, however slow.
-      if (used >= quota || (!walk && overDocs()) || (used > 0 && performance.now() - t0 > shareMs)) {
+      if (used >= quota || (!walk && overDocs()) || (used > 0 && clock() - t0 > shareMs)) {
         cut = true;
         // #67: in the walk, an entry that hashes to the very version a gap misses is still checked, past the
         // share: junk can't hash to one, and each is checked once per refresh (`seen`). Bound: this happens
@@ -512,7 +520,7 @@ export async function refreshIdentity(
     // evidence that more time would fill a gap left at the end. (Only answers of at most `keep` entries
     // get this far in the walk.)
     const unchecked = walk ? sorted.filter((x) => !checked.has(x.h)).map((x) => x.h) : [];
-    return { docs: out, cut, used, ms: performance.now() - t0, unchecked };
+    return { docs: out, cut, used, ms: clock() - t0, unchecked };
   };
   const accepted: string[] = [];
   const rejected = new Set<string>();

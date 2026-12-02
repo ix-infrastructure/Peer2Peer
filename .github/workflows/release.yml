@@ -87,7 +87,7 @@ jobs:
         run: |
           set -euo pipefail
           for p in core relay codex-bridge p2p ext-ix; do (cd "packages/$p" && npm ci --ignore-scripts --no-audit --no-fund); done
-          (cd packages/core && npm run build) && (cd packages/relay && npm run build) && (cd packages/codex-bridge && npm run build)
+          for p in core relay codex-bridge; do (cd "packages/$p" && npm run build); done
           for p in core relay codex-bridge p2p ext-ix; do (cd "packages/$p" && npm test); done
           node scripts/check-boundaries.mjs
           scripts/check-bundle.sh

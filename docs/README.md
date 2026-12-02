@@ -5,6 +5,7 @@
 | [Getting started](getting-started.md) | Install, set up, invite a friend, and see each other's sessions |
 | [Concepts](concepts.md) | Identities, devices, relays, friends, circles, sessions, envelopes, in plain words |
 | [FAQ](faq.md) | Common questions |
+| [OS keychain guide](keychain.md) | Keep device and identity keys in your operating system's keychain |
 | [Demo](demo/README.md) | A reproducible two-user demo on a local relay, plus VHS tapes for the GIF |
 
 | Use it | |
