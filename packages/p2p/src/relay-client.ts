@@ -55,6 +55,8 @@ export const CLOSE_AUTH_FAILED = 4001;
 export const CLOSE_CERT_EXPIRED = 4003;
 
 const REQUEST_TIMEOUT_MS = 15_000;
+/** At most this many other caps are tried, one round trip each, when a relay refuses a send's cap. */
+const MAX_FALLBACK_CAPS = 3;
 /** How long a short command waits for a relay's closing frame on its way out (pre-release review L1). */
 export const CLOSE_WAIT_MS = 1000;
 
@@ -282,6 +284,12 @@ export interface SendTarget {
   relay: string;
   /** The recipient's cap naming this relay; without one only `contact` goes, with PoW. */
   cap?: string;
+  /**
+   * Other caps we hold for this relay, next best first: tried in turn when the relay refuses `cap`
+   * (`undeliverable`, which is also what a revoked cap gets), so one dead cap doesn't lose a send
+   * that a live one would carry (#127).
+   */
+  fallback?: readonly string[];
 }
 
 export interface SendResult {
@@ -690,7 +698,13 @@ export class RelayPool {
           }
           // From here the frame goes onto an open connection (request refuses a closed one first).
           written = conn.isOpen;
-          const r = await conn.request(frame);
+          let r = await conn.request(frame);
+          // A refused cap stored nothing: the next one we hold for this relay may still work.
+          for (const next of (t.fallback ?? []).slice(0, MAX_FALLBACK_CAPS)) {
+            if (r.t === "sent" || relayCode(r.code ?? r.t) !== "undeliverable") break;
+            frame.cap = next;
+            r = await conn.request(frame);
+          }
           if (r.t === "sent") res.sent.push(t.relay);
           else res.errors.push({ relay: t.relay, code: relayCode(r.code ?? r.t), written: true });
         } catch (e) {

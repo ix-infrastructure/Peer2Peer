@@ -83,7 +83,7 @@ import {
   type Tunables,
 } from "./config.js";
 import { CliError } from "./errors.js";
-import { fetchChain, fetchTips, handlerPool, RelayPool, type EnvelopeHandler, type RelayConnection } from "./relay-client.js";
+import { fetchChain, fetchTips, handlerPool, RelayPool, type EnvelopeHandler, type RelayConnection, type SendTarget } from "./relay-client.js";
 import type { LookupFunction } from "node:net";
 import { isOwnRelay, privateGuardLookup } from "./shortcode.js";
 import type { SelectSpec } from "./prompt/picker.js";
@@ -175,6 +175,9 @@ export interface Delivery {
 }
 
 const CAP_PRIORITY = (c: { kinds: string[] }) => (c.kinds[0] === "*" ? 0 : 1);
+
+/** Send targets as stored and reported (the outbox, `unsent`): each relay's best cap, without the fallbacks. */
+const firstCaps = (targets: readonly SendTarget[]): { relay: string; cap?: string }[] => targets.map((t) => ({ relay: t.relay, ...(t.cap !== undefined ? { cap: t.cap } : {}) }));
 
 export class App {
   /** The person's front end vouched for this command (P2P_PERSON_TOKEN, checked once and removed: projects.ts). */
@@ -1269,6 +1272,15 @@ export class App {
 
   /** Caps we hold that let us reach `to` with `kind`, by relay (best first). */
   async capsFor(to: string, kind: string, extra: readonly string[] = []): Promise<Map<string, string>> {
+    return new Map([...(await this.capChoicesFor(to, kind, extra))].map(([r, caps]) => [r, caps[0]]));
+  }
+
+  /**
+   * Every cap we hold that lets us reach `to` with `kind`, by relay, best first. The best one can be
+   * dead at the relay while a later one works: a friend cap revoked by a block (an unblock issues no
+   * new one) next to a co-member's join cap, and the order between them is only their expiry (#127).
+   */
+  async capChoicesFor(to: string, kind: string, extra: readonly string[] = []): Promise<Map<string, string[]>> {
     const now = nowSec();
     const cands: { jws: string; relays: string[]; kinds: string[]; exp: number }[] = [];
     if (to === this.userId) {
@@ -1293,8 +1305,14 @@ export class App {
       if (p && p.iss === to && (p.sub === "*" || p.sub === this.userId)) cands.push({ jws: j, relays: p.relays, kinds: p.kinds, exp: p.exp });
     }
     const usable = cands.filter((c) => c.exp > now + 60 && capAllowsKind(c.kinds, kind)).sort((a, b) => CAP_PRIORITY(a) - CAP_PRIORITY(b) || b.exp - a.exp);
-    const out = new Map<string, string>();
-    for (const c of usable) for (const r of c.relays) if (!out.has(r)) out.set(r, c.jws);
+    const out = new Map<string, string[]>();
+    for (const c of usable) {
+      for (const r of c.relays) {
+        const list = out.get(r) ?? [];
+        if (!list.includes(c.jws)) list.push(c.jws);
+        out.set(r, list);
+      }
+    }
     return out;
   }
 
@@ -1345,7 +1363,7 @@ export class App {
     for (const [i, res] of results.entries()) {
       for (const r of res.sent) sentVia.add(r);
       for (const e of res.errors) errors.push({ did: outgoing[i].d, relay: e.relay, code: e.code, ...(e.written ? { written: true } : {}) });
-      if (res.sent.length === 0) unsent.push({ did: outgoing[i].d, env: outgoing[i].env, targets, codes: res.errors.map((e) => e.code) });
+      if (res.sent.length === 0) unsent.push({ did: outgoing[i].d, env: outgoing[i].env, targets: firstCaps(targets), codes: res.errors.map((e) => e.code) });
     }
     return { userId: to, devices: sealed, relays: [...sentVia], ...(errors.length > 0 ? { errors } : {}), ...(unsent.length > 0 ? { unsent } : {}) };
   }
@@ -1362,7 +1380,7 @@ export class App {
     opts: { onlyDevices?: readonly string[]; beforeSend?: (copies: { did: string; seq: number }[]) => Promise<void> } = {},
   ): Promise<{ did: string; env: string; targets: { relay: string; cap?: string }[] }[]> {
     const { targets, outgoing } = await this.sealCopies(to, kind, session, plaintext, opts);
-    return outgoing.map(({ d, env }) => ({ did: d, env, targets }));
+    return outgoing.map(({ d, env }) => ({ did: d, env, targets: firstCaps(targets) }));
   }
 
   private async sealCopies(
@@ -1371,14 +1389,14 @@ export class App {
     session: { own: string; sid: string },
     plaintext: object,
     opts: { refresh?: boolean; extraCaps?: readonly string[]; hint?: readonly string[]; onlyDevices?: readonly string[]; beforeSend?: (copies: { did: string; seq: number }[]) => Promise<void> },
-  ): Promise<{ targets: { relay: string; cap?: string }[]; outgoing: { d: string; env: string }[]; errors: NonNullable<Delivery["errors"]>; sealed: number }> {
+  ): Promise<{ targets: SendTarget[]; outgoing: { d: string; env: string }[]; errors: NonNullable<Delivery["errors"]>; sealed: number }> {
     const view = to === this.userId ? await this.ownView() : await this.viewFor(to, { refresh: opts.refresh, hint: opts.hint });
     if (!view) throw new CliError("unknown_user", `no identity document for ${to}: can't find their devices or relays`);
     // This device only when named in onlyDevices (a message to another session of ours here, or a
     // receipt for one): sealed to itself and sent through a relay like any other copy.
     const devices = view.devices.filter((d) => (to !== this.userId || d !== this.did || opts.onlyDevices?.includes(d) === true) && (!opts.onlyDevices || opts.onlyDevices.includes(d)));
     const relays = orderRelays(view.head.relays, view.relays).slice(0, 3);
-    const caps = await this.capsFor(to, kind, opts.extraCaps);
+    const caps = await this.capChoicesFor(to, kind, opts.extraCaps);
     const resolveCert = storeCertResolver(this.store);
     const errors: NonNullable<Delivery["errors"]> = [];
     // Certificates first (each verified, as before), then one seq block for every copy, then the
@@ -1398,7 +1416,12 @@ export class App {
     }
     const seqs = ready.length > 0 ? await this.state.nextSeqs(session.own, session.sid, ready.length) : [];
     if (opts.beforeSend && ready.length > 0) await opts.beforeSend(ready.map((r, i) => ({ did: r.d, seq: seqs[i] })));
-    const targets = relays.map((r) => ({ relay: r, cap: caps.get(r) })).filter((t) => t.cap !== undefined || kind === "contact");
+    const targets: SendTarget[] = relays
+      .map((r) => {
+        const [cap, ...fallback] = caps.get(r) ?? [];
+        return { relay: r, cap, ...(fallback.length > 0 ? { fallback } : {}) };
+      })
+      .filter((t) => t.cap !== undefined || kind === "contact");
     const outgoing: { d: string; env: string }[] = [];
     for (const [i, { d, kpk }] of ready.entries()) {
       const env = sealEnvelopeV3({

@@ -2,6 +2,12 @@
 
 All five npm packages (`@peer2peer/core`, `relay`, `codex-bridge`, `cli` and `ext-ix`) and the Claude Code mod are released together and always carry the same version. [docs/releasing.md](docs/releasing.md) describes how a release is made.
 
+## Unreleased
+
+### Fixes
+
+- **A circle join no longer fails on a dead cap when a live one would carry it (#127).** After a block and an unblock, the person you unblocked still holds your old friend cap, which the block revoked at the relay (an unblock issues no new one), next to your co-member join cap. A send picked one cap per relay, ordered only by expiry, so when the friend cap was the newer one (a friendship newer than the circle, or both issued in the same second) their join reached 0 relays and `held approve` said `undelivered`. A send whose cap the relay refuses (`undeliverable`) now tries the next cap held for that relay, up to 3 more, one round trip each; a refused send stores nothing, so nothing is delivered twice. The `undelivered` error for a join now names the relays' codes. Nothing changes on the wire.
+
 ## 0.1.4
 
 Agent sandboxes set up for you, keys in the OS keychain, a Codex bridge that reads newer Codex versions, and identity-history and rotation hardening. Nothing changes on the wire: 0.1.4 clients interoperate in both directions with 0.1.3 and 0.1.2, which the cross-version matrix ([docs/compatibility.md](docs/compatibility.md)) checks against the previous two releases, as committed at their tags and as npm installs them.
