@@ -113,7 +113,9 @@ jobs:
           node-version: ${{ matrix.node }}
       - name: npm cache dir
         id: npm-cache
-        run: echo "dir=$(npm config get cache)" >> "$GITHUB_OUTPUT"
+        run: |
+          d=$(npm config get cache)
+          echo "dir=$d" >> "$GITHUB_OUTPUT"
       - name: restore the npm cache
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -144,7 +146,8 @@ jobs:
           npm run lint
           npm test
           npm run build
-          test -f dist/index.js && test -f dist/index.d.ts
+          test -f dist/index.js
+          test -f dist/index.d.ts
       - name: "relay: typecheck, lint, test, build"
         working-directory: packages/relay
         run: |
@@ -155,7 +158,8 @@ jobs:
           npm run lint
           npm test
           npm run build
-          test -f dist/index.js && test -f dist/bin.js
+          test -f dist/index.js
+          test -f dist/bin.js
       - name: "codex-bridge: typecheck, lint, test, build"
         working-directory: packages/codex-bridge
         run: |
@@ -178,7 +182,8 @@ jobs:
           npm run lint
           npm test
           npm run build
-          test -f dist/index.js && test -x dist/bin.js
+          test -f dist/index.js
+          test -x dist/bin.js
       - name: "ext-ix: typecheck, lint, test, build"
         working-directory: packages/ext-ix
         run: |
