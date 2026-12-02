@@ -8,6 +8,10 @@ All five npm packages (`@peer2peer/core`, `relay`, `codex-bridge`, `cli` and `ex
 
 - **`ws` 8.23.0 in the relay and the CLI ([GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)).** `ws` before 8.23.0 answers every ping with a pong automatically and without a bound, so a peer that floods pings while not reading could make the other side buffer pongs until it ran out of memory. On a relay, any client could do that; in the CLI (and the Claude Code mod's bundled copy), a relay could. Updated from 8.22.0 in `@peer2peer/relay` and `@peer2peer/cli`, and the mod's bundle is rebuilt.
 
+### Fixes
+
+- **The Codex bridge reads a session's rollout file one read at a time.** A tool call, an incoming message and a release request can each refresh the session's sandbox mode at once. Two reads from the same offset counted lines twice and left the offset past the end of the file, so the next read saw "the rollout file shrank" and distrusted the session for good: everything from other people was held and every release refused until Codex restarted. Overlapping reads could also garble a turn context. Refreshes now queue.
+
 ## 0.1.4
 
 Agent sandboxes set up for you, keys in the OS keychain, a Codex bridge that reads newer Codex versions, and identity-history and rotation hardening. Nothing changes on the wire: 0.1.4 clients interoperate in both directions with 0.1.3 and 0.1.2, which the cross-version matrix ([docs/compatibility.md](docs/compatibility.md)) checks against the previous two releases, as committed at their tags and as npm installs them.
