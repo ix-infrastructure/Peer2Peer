@@ -4,13 +4,17 @@
 // denylist, not whole tips, so the view isn't stuck forked) and R2 (hostile
 // fetch results can't stall the refresh).
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createIdentityDoc, mergeFields, verifyIdentityDocSignature, type VerifiedIdentityDoc } from "../identitydoc.js";
-import { addIdentityVersion, getIdentityView, jumpIdentity, refreshIdentity, REFRESH_BUDGET_MS, type IdentityFetcher } from "../state.js";
+import { addIdentityVersion, getIdentityView, jumpIdentity, refreshIdentity, type IdentityFetcher } from "../state.js";
 import { b64uEncode } from "../../encoding.js";
 import { randomBytes } from "../../crypto.js";
 import { decodeJws, signJws } from "../../jws.js";
 import { makeUser, NOW, RELAY, storeKnowing, type TestUser } from "./fixtures.js";
+import { machine, work } from "./workmeter.js";
+
+// #134: the refresh's work bounds are metered per signature check (see workmeter.ts), not by the wall clock.
+vi.mock("../../crypto.js", async () => (await import("./workmeter.js")).countingCrypto());
 
 function doc(u: TestUser, f: { ver: number; prev: string; devices: string[]; keyholders: string[]; iat: number; merge?: string }): VerifiedIdentityDoc {
   return verifyIdentityDocSignature(
@@ -100,22 +104,20 @@ async function longChain() {
 }
 
 /**
- * The time budget for a refresh that does linear work: what verifying every document once costs on
- * this machine right now (`docs`: each is signature-checked once, valid or not), times 8,
- * with a floor. A refresh storm (junk tips × chain walk, ~12,000 verifications here, ~45× the
- * calibration) blows through it; ordinary scheduling noise under a parallel test run (the
- * calibration slows down with it) doesn't. A fixed wall-clock limit flaked at 1085 ms vs 1000 ms.
+ * Linear work: the signature checks of verifying every document once (`docs`: the held chain and everything the
+ * relays sent, valid or not), counted, times 2. A refresh storm (junk tips × chain walk) was ~12,000 checks
+ * here, over 20× this bound. The check count replaces a wall-clock limit that failed on loaded runners.
  */
-function linearBudgetMs(docs: readonly string[]): number {
-  const t0 = performance.now();
+function linearChecks(docs: readonly string[]): number {
+  const c0 = work.checks;
   for (const d of docs) {
     try {
       verifyIdentityDocSignature(d);
     } catch {
-      // junk: the failing check is the cost being measured
+      // junk: the failing check is the work being counted
     }
   }
-  return Math.max(1500, 8 * (performance.now() - t0));
+  return 2 * (work.checks - c0);
 }
 
 describe("R2: hostile fetch results can't stall the refresh", () => {
@@ -135,21 +137,22 @@ describe("R2: hostile fetch results can't stall the refresh", () => {
         return junkTips;
       },
     };
-    const budget = linearBudgetMs([...u.docs.map((d) => d.jws), real.jws, ...junkTips]);
-    const t0 = performance.now();
-    const view = await refreshIdentity(store, u.userId, fetcher, { now: NOW });
-    const ms = performance.now() - t0;
+    const bound = linearChecks([...u.docs.map((d) => d.jws), ...junkTips]); // u.docs: the held chain and the real tip
+    work.checks = 0;
+    // Default budgets, on a machine where a check costs 1 ms: deterministic (#134).
+    const view = await refreshIdentity(store, u.userId, fetcher, { now: NOW, clock: machine(1) });
+    expect(view.incomplete).toBeUndefined();
     expect(view.head.hash).toBe(real.hash);
     // No storm: one tips fetch, no chain walk (the real tip chains onto the held head) ...
     expect(tipCalls).toBe(1);
     expect(chainCalls).toBe(0);
-    // ... and time linear in the documents seen, measured against this machine's own speed.
-    expect(ms).toBeLessThan(budget);
+    // ... and work linear in the documents seen: counted, not timed (#134).
+    expect(work.checks).toBeLessThanOrEqual(bound);
   });
 
   it("a junk chain walk over a real gap fails closed quickly", async () => {
     const { u, store } = await longChain();
-    u.publish({ iat: NOW - 20 }); // v62, withheld
+    const v62 = u.publish({ iat: NOW - 20 }); // withheld
     const v63 = u.publish({ iat: NOW - 10 });
     const junkPage = Array.from({ length: 200 }, (_, i) => junk(v63, i));
     let requests = 0;
@@ -160,13 +163,13 @@ describe("R2: hostile fetch results can't stall the refresh", () => {
         return junkPage;
       },
     };
-    const budget = linearBudgetMs([...u.docs.map((d) => d.jws), v63.jws, ...junkPage]);
-    const t0 = performance.now();
-    // An explicit chain-work budget: on a slow runner the default (REFRESH_BUDGET_MS) can run out first, and the refresh
-    // then returns `incomplete` (nothing accepted, the head unchanged, approvals refused). This test is about the junk
-    // page ending the walk; the check shares keep their default, and time is checked below.
-    await expect(refreshIdentity(store, u.userId, fetcher, { now: NOW, budgetMs: 60_000, checkMs: REFRESH_BUDGET_MS })).rejects.toThrow(/chain-broken/);
-    expect(performance.now() - t0).toBeLessThan(budget);
+    const bound = linearChecks([...u.docs.filter((d) => d.hash !== v62.hash).map((d) => d.jws), ...junkPage]);
+    work.checks = 0;
+    // Default budgets, on a machine where a check costs 1 ms (#134): the budgets can't run out first on a loaded
+    // runner (which made the refresh `incomplete` instead), so this is about the junk page ending the walk.
+    await expect(refreshIdentity(store, u.userId, fetcher, { now: NOW, clock: machine(1) })).rejects.toThrow(/chain-broken/);
+    // Quickly: work linear in the documents seen, counted, not timed.
+    expect(work.checks).toBeLessThanOrEqual(bound);
     expect(requests).toBe(1); // a page with nothing valid ends the walk
     expect((await getIdentityView(store, u.userId))?.head.ver).toBe(61);
   });
@@ -175,7 +178,11 @@ describe("R2: hostile fetch results can't stall the refresh", () => {
     const { u, store } = await longChain();
     const other = makeUser("mallory");
     const real = u.publish({ iat: NOW - 10 });
-    const view = await refreshIdentity(store, u.userId, async () => [other.doc.jws, real.jws], { now: NOW });
+    work.keys.clear();
+    const view = await refreshIdentity(store, u.userId, async () => [other.doc.jws, real.jws], { now: NOW, clock: machine(1) });
     expect(view.head.hash).toBe(real.hash);
+    // Ignored before any signature check: mallory's document cost no curve work.
+    expect(work.keys.has(other.doc.ik)).toBe(false);
+    expect(work.keys.has(real.ik)).toBe(true);
   });
 });

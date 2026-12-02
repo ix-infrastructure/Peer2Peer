@@ -24,6 +24,14 @@ function sameKeyJunk(payload: Record<string, unknown>, i: number): string {
  * #125: a machine on which every read of the refresh's clock costs `ms`. The same work then always counts as
  * the same time, on any runner and under any load, and a larger `ms` stands in for slower hardware (a
  * Raspberry Pi, a loaded CI runner). With the wall clock these tests measured how busy the test machine was.
+ *
+ * #134: it charges per clock READ, not per unit of work. The assumption: refreshIdentity reads its clock about
+ * once per signature check of a relay's answer (the share test in `admit`) and a few times per section and per
+ * document placed; decoding, hashing, sorting and building the held chain cost nothing. A clock read added
+ * to the refresh (or one removed) changes what these cases measure, so check them when touching the metering.
+ * Not charged per check (workmeter.ts, which refreshdos.test.ts uses): that also prices building the held
+ * chain, and then no machine is both slower than a relay's walk share per check (the 400 ms case below) and
+ * fast enough to build a 20-version chain within the chain-work budget, which the walk case needs.
  */
 function machine(ms: number): () => number {
   let t = 0;
