@@ -11,7 +11,7 @@
 // be present.
 
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -116,6 +116,30 @@ test("sizing follows RAM, and --preset and --port override it", () => {
   const forced = sh(["--dry-run", ...URL, "--preset", "small", "--port", "9000"], { ...JETSON, P2P_DETECT_MEM_MB: "16000" });
   assert.match(forced.out, /preset small, memory cap 768m/);
   assert.match(forced.out, /-p 127\.0\.0\.1:9000:8080/);
+});
+
+test("a failing sysctl still reaches the 2048 MB RAM fallback under set -e", () => {
+  // Force the sysctl branch (skip /proc/meminfo) and put a failing sysctl first on PATH.
+  // Without the || true in detect_mem_mb, main would exit silently before the fallback.
+  const dir = mkdtempSync(join(tmpdir(), "p2p-sysctl-fail-"));
+  try {
+    writeFileSync(join(dir, "sysctl"), "#!/bin/sh\nexit 1\n");
+    chmodSync(join(dir, "sysctl"), 0o755);
+    const script = join(dir, "install-relay.sh");
+    writeFileSync(script, readFileSync(SH, "utf8").replace("[ -r /proc/meminfo ]", "[ -r /proc/meminfo-missing-for-test ]"));
+    const { P2P_DETECT_MEM_MB: _omit, ...env } = JETSON;
+    const r = spawnSync("sh", [script, "--dry-run", ...URL], {
+      cwd: repo,
+      env: { PATH: `${dir}:${process.env.PATH}`, HOME: process.env.HOME, ...env },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stderr, /couldn't read the RAM size; assuming 2048 MB/);
+    assert.match(r.stdout, /detected: .* ram=2048MB /);
+    assert.match(r.stdout, /plan: Docker 20\.10\.21, preset small, memory cap 768m/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("--data-dir bind-mounts the directory and warns when it is on flash", () => {

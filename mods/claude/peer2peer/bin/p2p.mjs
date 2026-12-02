@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// @peer2peer/core 0.1.4 321d9233bad61633
+// @peer2peer/core 0.1.4 705ad1388e0c2e5e
 import { createRequire as __p2pCreateRequire } from "node:module";
 const require = __p2pCreateRequire(import.meta.url);
 var __create = Object.create;
@@ -11071,15 +11071,16 @@ async function refreshIdentity(store2, userId, fetch2, opts = {}) {
   const maxDocs = opts.maxDocs ?? MAX_REFRESH_DOCS;
   const budgetMs = opts.budgetMs ?? REFRESH_BUDGET_MS;
   const checkMs = opts.checkMs ?? budgetMs;
+  const clock = opts.clock ?? (() => performance.now());
   let examined = 0;
   const begin2 = () => {
-    sectionStart = Date.now();
+    sectionStart = clock();
   };
   const end = () => {
-    cpuMs += Date.now() - sectionStart;
+    cpuMs += clock() - sectionStart;
   };
   const overBudget = () => {
-    if (!exhausted && cpuMs + (Date.now() - sectionStart) > budgetMs)
+    if (!exhausted && cpuMs + (clock() - sectionStart) > budgetMs)
       exhausted = true;
     return exhausted;
   };
@@ -11103,7 +11104,7 @@ async function refreshIdentity(store2, userId, fetch2, opts = {}) {
   const sentBy = /* @__PURE__ */ new Map();
   let wanted = /* @__PURE__ */ new Set();
   const admit = (list, keep, quota, walk = false, shareMs = Infinity, relay) => {
-    const t0 = performance.now();
+    const t0 = clock();
     if (walk && list.length > keep)
       return { docs: [], cut: false, used: 0, ms: 0, unchecked: [] };
     const sent = relay === void 0 ? void 0 : sentBy.get(relay) ?? sentBy.set(relay, /* @__PURE__ */ new Set()).get(relay);
@@ -11131,7 +11132,7 @@ async function refreshIdentity(store2, userId, fetch2, opts = {}) {
     for (const { j, h } of claimed) {
       if (out.length >= keep)
         break;
-      if (used >= quota || !walk && overDocs() || used > 0 && performance.now() - t0 > shareMs) {
+      if (used >= quota || !walk && overDocs() || used > 0 && clock() - t0 > shareMs) {
         cut = true;
         if (walk && wanted.has(h)) {
           used++;
@@ -11167,7 +11168,7 @@ async function refreshIdentity(store2, userId, fetch2, opts = {}) {
       }
     }
     const unchecked = walk ? sorted.filter((x) => !checked.has(x.h)).map((x) => x.h) : [];
-    return { docs: out, cut, used, ms: performance.now() - t0, unchecked };
+    return { docs: out, cut, used, ms: clock() - t0, unchecked };
   };
   const accepted = [];
   const rejected = /* @__PURE__ */ new Set();
