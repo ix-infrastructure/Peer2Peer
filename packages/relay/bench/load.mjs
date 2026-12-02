@@ -25,6 +25,7 @@
 //   node bench/load.mjs [--only connections,throughput,...] [--workers 4] [--quick]
 //                       [--conns 5000] [--rows 1000000] [--json out.json] [--cpu-prof DIR]
 //                       [--sizes 1024,65536] [--rates 1000,2000] [--pairs 200]   (throughput only)
+//                       [--attacks first-contact,auth]                         (abuse only: name filter)
 //
 // --quick shrinks every scenario for a smoke run (about two minutes).
 // --cpu-prof DIR runs the relay with --cpu-prof, one .cpuprofile per relay process.
@@ -78,6 +79,7 @@ const { values: args } = parseArgs({
     sizes: { type: "string" },
     rates: { type: "string" },
     pairs: { type: "string" },
+    attacks: { type: "string" },
   },
 });
 const QUICK = args.quick;
@@ -499,6 +501,9 @@ async function startCanary(relay) {
  * Runs an attack for `ms` while the canary measures; reports both and the relay's peaks.
  * Anything slow on the attacker's side (minting identities, sealing) is done before, outside the window.
  */
+/** --attacks a,b: only the attacks whose names contain one of these (the baseline always runs). */
+const wantAttack = (name) => !args.attacks || name.startsWith("baseline") || args.attacks.split(",").some((a) => name.includes(a));
+
 async function attack(relay, canary, name, ms, fn) {
   await portGuard(log);
   await canary.reset();
@@ -582,6 +587,7 @@ async function scenarioAbuse() {
           ["first-contact flood, 1 address", 1, 200, 210],
           ["first-contact flood, 200 addresses", 200, 5, 211],
         ]) {
+          if (!wantAttack(label)) continue;
           gotAtVictim = 0;
           const list = [];
           for (let i = 0; i < nIps; i++)
@@ -620,6 +626,7 @@ async function scenarioAbuse() {
         ["bad-signature flood, 50 addresses, 63 KiB", 50, 8, 63 * 1024, 221],
         ["bad-signature flood, 50 addresses, 1 KiB", 50, 8, 1024, 222],
       ]) {
+        if (!wantAttack(label)) continue;
         const sink = makeDevice("sink");
         const list = [];
         for (let i = 0; i < nIps; i++)
@@ -655,6 +662,7 @@ async function scenarioAbuse() {
         ["auth flood, unseen valid certificates, 400 IPv6 /64s", true],
         ["auth flood, unseen certificates with a bad signature, 400 IPv6 /64s", false],
       ]) {
+        if (!wantAttack(label)) continue;
         const certs = mint(QUICK ? 1500 : 4000, "auth-flood").map((d) => (valid ? d : { ...d, cert: badSig(d.cert) }));
         out.attacks.push(
           await attack(relay, canary, label, ms, async (ctl) => {
@@ -683,7 +691,7 @@ async function scenarioAbuse() {
       }
 
       // d) Oversized frames (past the 96 KiB frame cap), and near-limit garbage the relay must parse.
-      out.attacks.push(
+      if (wantAttack("oversized frames")) out.attacks.push(
         await attack(relay, canary, "oversized frames (1 MiB), 20 addresses reconnecting", ms, async (ctl) => {
           const big = "x".repeat(1 << 20);
           const res = {};
@@ -706,7 +714,7 @@ async function scenarioAbuse() {
           return { frames, outcomes: res };
         }),
       );
-      {
+      if (wantAttack("near-limit garbage frames")) {
         const list = [];
         for (let i = 0; i < 20; i++) for (const device of mint(64, "attacker")) list.push({ device, ip: ipFor(231, i) });
         // Valid JSON the relay parses in full before refusing it.
@@ -735,7 +743,7 @@ async function scenarioAbuse() {
       }
 
       // e) Slowloris: idle unauthenticated WebSockets, and raw TCP sockets dribbling HTTP headers.
-      out.attacks.push(
+      if (wantAttack("idle unauthenticated")) out.attacks.push(
         await attack(relay, canary, "idle unauthenticated WebSockets, 300 addresses × 8", ms, async (ctl) => {
           const held = [];
           const res = {};
@@ -759,7 +767,7 @@ async function scenarioAbuse() {
           return { attempts: res, stillOpenAtEnd: stillOpen, closeCodes: closes };
         }),
       );
-      out.attacks.push(
+      if (wantAttack("slow HTTP headers")) out.attacks.push(
         await attack(relay, canary, "slow HTTP headers (raw TCP), one address, 2000 sockets", ms, async (ctl) => {
           const socks = [];
           let opened = 0;
@@ -796,6 +804,7 @@ async function scenarioAbuse() {
         ["many connections from one IPv4 address", () => "10.234.0.1"],
         ["many connections from one IPv6 /64", (i) => `2001:db8:234:1::${(i + 1).toString(16)}`],
       ]) {
+        if (!wantAttack(label)) continue;
         const devices = mint(QUICK ? 600 : 2000, "one-address");
         out.attacks.push(
           await attack(relay, canary, label, ms, async (ctl) => {

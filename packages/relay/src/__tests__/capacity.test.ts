@@ -100,6 +100,25 @@ describe("acks: applied together, once per event-loop turn", () => {
     expect(r.store.counts().envelopes).toBe(0);
   });
 
+  it("acks never pile up: past the pending cap they are applied before the next frame is read", async () => {
+    r = await startRelay({ limits: { framesPerConnPerMinute: 100_000 } });
+    const { receivers } = await parked(1, 1);
+    const rel = internals();
+    const conn = [...rel.conns].find((c: any) => c.auth?.did === receivers[0].d.did);
+    const foreign = Array.from({ length: 1024 }, (_, i) => rel.wireRid(5_000_000 + i));
+    let most = 0;
+    // An ack flood: 40 full frames in one turn, far past what one flush takes.
+    for (let i = 0; i < 40; i++) {
+      rel.onAck(conn, conn.auth, { t: "ack", rids: foreign }, undefined);
+      most = Math.max(most, rel.pendingAckRids);
+    }
+    expect(most).toBeLessThan(4 * 2048);
+    rel.onAck(conn, conn.auth, { t: "ack", rids: receivers[0].rids }, undefined);
+    for (let i = 0; i < 10 && rel.pendingAckRids > 0; i++) await tick();
+    expect(rel.pendingAckRids).toBe(0);
+    expect(r.store.counts().envelopes).toBe(0);
+  });
+
   it("acks still waiting when the relay shuts down are applied before the store closes", async () => {
     const dir = mkdtempSync(join(tmpdir(), "relay-ack-close-"));
     const path = join(dir, "relay.db");
@@ -210,4 +229,56 @@ describe("slow HTTP headers", () => {
     expect(held).toBeGreaterThanOrEqual(HEADERS_TIMEOUT_MS - 1000);
     expect(held).toBeLessThan(HEADERS_TIMEOUT_MS + 4000);
   }, 20_000);
+});
+
+describe("sends past the per-sender budget", () => {
+  it("are refused before the envelope is decoded", async () => {
+    r = await startRelay({ limits: { sendsPerMinute: 2 } });
+    const alice = makeDevice(makeIdentity(), r.nowSec());
+    const bob = makeDevice(makeIdentity(), r.nowSec());
+    (await authed(r, bob)).close();
+    const ac = await authed(r, alice);
+    const cap = makeCap(bob, r.nowSec()).jws;
+    let parsed = 0;
+    const original = r.relay.crypto.parseOuterEnvelope;
+    r.relay.crypto.parseOuterEnvelope = (jws: string) => (parsed++, original.call(r.relay.crypto, jws));
+    const codes = [];
+    try {
+      for (let i = 0; i < 6; i++) {
+        const f = await ac.request({ t: "send", to: bob.identity.userId, tdid: bob.did, env: makeEnvelope(alice, to(bob)), cap });
+        codes.push(f.t === "sent" ? "sent" : f.code);
+      }
+    } finally {
+      r.relay.crypto.parseOuterEnvelope = original;
+    }
+    expect(codes).toEqual(["sent", "sent", "rate-limited", "rate-limited", "rate-limited", "rate-limited"]);
+    expect(parsed).toBe(2);
+  });
+});
+
+describe("first contacts past their limits", () => {
+  it("are refused before the envelope signature is checked", async () => {
+    r = await startRelay({ limits: { contactPerPairPerHour: 2 } });
+    const alice = makeDevice(makeIdentity(), r.nowSec());
+    const bob = makeDevice(makeIdentity(), r.nowSec());
+    (await authed(r, bob)).close();
+    const ac = await authed(r, alice);
+    let verified = 0;
+    const original = r.relay.crypto.verifyEnvelope;
+    r.relay.crypto.verifyEnvelope = (env, fcert) => (verified++, original.call(r.relay.crypto, env, fcert));
+    const codes = [];
+    try {
+      for (let i = 0; i < 5; i++) {
+        const f = await ac.request({ t: "send", to: bob.identity.userId, tdid: bob.did, env: makeEnvelope(alice, to(bob), { kind: "contact" }) });
+        codes.push(f.t === "sent" ? "sent" : f.code);
+      }
+      // A cap-less send of another kind is refused before any signature work too.
+      const f = await ac.request({ t: "send", to: bob.identity.userId, tdid: bob.did, env: makeEnvelope(alice, to(bob)) });
+      codes.push(f.t === "sent" ? "sent" : f.code);
+    } finally {
+      r.relay.crypto.verifyEnvelope = original;
+    }
+    expect(codes).toEqual(["sent", "sent", "rate-limited", "rate-limited", "rate-limited", "undeliverable"]);
+    expect(verified).toBe(2);
+  });
 });

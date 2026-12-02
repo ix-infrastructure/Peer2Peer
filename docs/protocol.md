@@ -477,6 +477,7 @@ A capability is the recipient's signed permission for one sender to reach their 
 - **Reply:** `{"t":"sent","id"}` or `{"t":"error","id","code"}`.
   - Codes: `undeliverable` (any capability or mailbox failure, one code so nothing leaks), `rate-limited`, `too-large`, `bad-envelope`.
   - **A cap-less `contact` to a mailbox the relay doesn't know is answered `sent` and silently dropped.** That way it doesn't reveal whether the mailbox exists.
+  - A relay MAY apply its rate limits, the contact limits of step 4 included, before the signature check of step 2, so a flood costs it no signature work. A send that is both over a limit and malformed then gets `rate-limited` (or `undeliverable`) rather than `bad-envelope`. Clients must not rely on which of several failing checks answers.
 - **Store:** the relay stores the envelope for mailbox `(to, tdid)` until it is acked, or for 7 days.
 - **Delivery:** `{"t":"env","rid":"<relay id>","env":"<jws>"}`, in arrival order, while the mailbox has a live connection.
   - The client acks with `{"t":"ack","rids":[...]}`, and the relay deletes acked envelopes.

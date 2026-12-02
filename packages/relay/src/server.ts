@@ -122,6 +122,8 @@ export const REQUEST_TIMEOUT_MS = 20_000;
 const CONNECTIONS_CHECK_MS = 2_000;
 /** Most rids one ack flush deletes in a transaction before it yields to the event loop. */
 const ACK_FLUSH_RIDS = 2048;
+/** Acked rids waiting at most; past it, onAck applies them at once. */
+const ACK_PENDING_MAX = 4 * ACK_FLUSH_RIDS;
 /** Gauges read store counts at most this often, so scrapes never scan tables. */
 const COUNTS_TTL_MS = 60_000;
 const WIRE_RID_RE = /^[A-Za-z0-9_-]{22}$/;
@@ -1464,6 +1466,10 @@ export class Relay {
     // 1. Parses, ≤ 64 KiB, and env.to/tdid match the routing fields.
     const size = Buffer.byteLength(envJws, "utf8");
     if (size > this.config.limits.envelopeBytes) return result("too-large");
+    // The per-sender budget before any parsing: env.from must be this connection's userId (below),
+    // so a send past it can only be refused. Decoding it first let 1,000 cheap identities on 200
+    // addresses fill the relay's CPU with sends it then refused (docs/relay-capacity.md).
+    if (!this.limiters.sends.has(auth.iss)) return result("rate-limited");
     let env: OuterEnvelope;
     try {
       env = this.crypto.parseOuterEnvelope(envJws);
@@ -1491,6 +1497,14 @@ export class Relay {
     L.sends.take(env.from);
     L.sendBytesConn.take(connKey, size);
     L.sendBytesIp.take(conn.ip, size);
+    // A send without a cap is a first contact (step 4): its own limits are checked here too, before
+    // the signature, so a contact flood is refused for the price of a parse. Checked after the
+    // signature, 1,000 identities on 200 addresses kept the relay's CPU full with signature checks
+    // on contacts it then refused (docs/relay-capacity.md). Only the charge waits for step 4.
+    if (capJws === undefined) {
+      if (env.kind !== "contact") return result("undeliverable");
+      if (!L.contactSender.has(env.from) || !L.contactPair.has(`${env.from}\n${to}`) || !L.contactIp.has(conn.ip)) return result("rate-limited");
+    }
 
     // 2. fcert (§2.3 rules 1–5) and the envelope signature under fcert.spk.
     // An fcert byte-identical to the authenticated cert was verified at auth.
@@ -1669,6 +1683,10 @@ export class Relay {
     else this.pendingAcks.set(key, { iss: auth.iss, did: auth.did, rids: internal });
     this.pendingAckRids += internal.length;
     this.ackFlush ??= setImmediate(() => this.flushAcks());
+    // Backpressure: past ACK_PENDING_MAX the acks are applied now, before the relay reads this
+    // connection's next frame, as they were before batching. Acks can't pile up in memory
+    // faster than they are applied (an ack flood, or a fast drain outrunning its own acks).
+    while (this.pendingAckRids >= ACK_PENDING_MAX) this.flushAcks();
   }
 
   /**
