@@ -2,11 +2,23 @@
 
 All five npm packages (`@peer2peer/core`, `relay`, `codex-bridge`, `cli` and `ext-ix`) and the Claude Code mod are released together and always carry the same version. [docs/releasing.md](docs/releasing.md) describes how a release is made.
 
-## Unreleased
+## 0.1.5
+
+A security release. `ws` is updated to fix a memory-exhaustion DoS that any client could aim at a relay (and a relay at a client). Also in it: a Codex bridge race that could hold every message, circle joins after an unblock, and a faster, harder-to-flood relay. Nothing changes on the wire. One clarification: when a send breaks a rate limit and is also malformed, a relay may now answer `rate-limited` (or `undeliverable`) instead of `bad-envelope` (see docs/protocol.md, review log R-L1). 0.1.5 clients interoperate in both directions with 0.1.4 and 0.1.3, which the cross-version matrix checks.
+
+### Upgrade
+
+- **Relay operators: upgrade first.** The `ws` fix matters most on relays, which any client can reach. Use the relay installers once they're pinned to 0.1.5, or rebuild from the `v0.1.5` tag.
+- **Clients:** install with the one-line installers once they're pinned to 0.1.5, or `npm i -g @peer2peer/cli@0.1.5 @peer2peer/ext-ix@0.1.5`. The Claude Code mod ships matching copies of both. Each package depends on exactly `0.1.5` of the others.
+- **Codex users:** if Codex held every message from other people and refused every release until restarted, that was the rollout race. Upgrading fixes it.
 
 ### Security
 
 - **`ws` 8.23.0 in the relay and the CLI ([GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)).** `ws` before 8.23.0 answers every ping with a pong automatically and without a bound, so a peer that floods pings while not reading could make the other side buffer pongs until it ran out of memory. On a relay, any client could do that; in the CLI (and the Claude Code mod's bundled copy), a relay could. Updated from 8.22.0 in `@peer2peer/relay` and `@peer2peer/cli`, and the mod's bundle is rebuilt.
+
+### Features
+
+- **`p2p version` and `p2p version --json` (#19, #31).** The CLI version, the protocol minor it speaks (`protocol 3.1`), the capabilities it advertises (`CLI_CAPS`, as in its statuses) and the Node.js version, for bug reports and comparing clients ([docs/compatibility.md](docs/compatibility.md)). It needs no identity, loads no extension and makes no network call, so it works before `p2p setup`. It changes nothing, so an agent may run it too. `p2p --version` still prints only the package version. Thanks to Sarbajit Sengupta.
 
 ### Fixes
 
