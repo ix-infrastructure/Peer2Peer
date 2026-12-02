@@ -2,6 +2,12 @@
 
 All five npm packages (`@peer2peer/core`, `relay`, `codex-bridge`, `cli` and `ext-ix`) and the Claude Code mod are released together and always carry the same version. [docs/releasing.md](docs/releasing.md) describes how a release is made.
 
+## Unreleased
+
+### Fixed
+
+- **Core: a refresh's work bounds are metered with a monotonic clock, and tests can inject it (#125).** `refreshIdentity` measured the chain-work budget with `Date.now()` (whole milliseconds, and it can jump) and each relay's checking share with `performance.now()`. Both now use one clock, `performance.now()` by default, which a new `clock` option replaces. The admission tests (T1) pass a clock that advances a fixed amount per read, so they model a slower machine exactly instead of depending on how busy the CI runner is. Under load they failed now and then; the cause was the tests, not the per-relay shares: with the other relays sending nothing at all, the honest relay's refresh came out the same as with the junk. A new test checks that an honest relay needing several checks gets its whole share however much junk the others send, which fails if the relays share one checking budget.
+
 ## 0.1.4
 
 Agent sandboxes set up for you, keys in the OS keychain, a Codex bridge that reads newer Codex versions, and identity-history and rotation hardening. Nothing changes on the wire: 0.1.4 clients interoperate in both directions with 0.1.3 and 0.1.2, which the cross-version matrix ([docs/compatibility.md](docs/compatibility.md)) checks against the previous two releases, as committed at their tags and as npm installs them.
