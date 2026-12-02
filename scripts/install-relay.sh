@@ -196,8 +196,13 @@ detect_mem_mb() {
   if [ -r /proc/meminfo ]; then
     awk '/^MemTotal:/ { printf "%d\n", $2 / 1024 }' /proc/meminfo
   elif have sysctl; then
-    b=$(sysctl -n hw.memsize 2>/dev/null) && [ -n "$b" ] && echo $((b / 1048576))
+    # A failed sysctl must not abort main under set -e before the 2048 MB
+    # fallback runs (MEM_MB=${P2P_DETECT_MEM_MB-$(detect_mem_mb)}).
+    if b=$(sysctl -n hw.memsize 2>/dev/null) && [ -n "$b" ]; then
+      echo $((b / 1048576))
+    fi
   fi
+  return 0
 }
 
 detect_glibc() {
