@@ -16,6 +16,10 @@ A security release. `ws` is updated to fix a memory-exhaustion DoS that any clie
 
 - **`ws` 8.23.0 in the relay and the CLI ([GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr)).** `ws` before 8.23.0 answers every ping with a pong automatically and without a bound, so a peer that floods pings while not reading could make the other side buffer pongs until it ran out of memory. On a relay, any client could do that; in the CLI (and the Claude Code mod's bundled copy), a relay could. Updated from 8.22.0 in `@peer2peer/relay` and `@peer2peer/cli`, and the mod's bundle is rebuilt.
 
+### Features
+
+- **`p2p version` and `p2p version --json` (#19, #31).** The CLI version, the protocol minor it speaks (`protocol 3.1`), the capabilities it advertises (`CLI_CAPS`, as in its statuses) and the Node.js version, for bug reports and comparing clients ([docs/compatibility.md](docs/compatibility.md)). It needs no identity, loads no extension and makes no network call, so it works before `p2p setup`. It changes nothing, so an agent may run it too. `p2p --version` still prints only the package version. Thanks to Sarbajit Sengupta.
+
 ### Fixes
 
 - **The Codex bridge reads a session's rollout file one read at a time.** A tool call, an incoming message and a release request can each refresh the session's sandbox mode at once. Two reads from the same offset counted lines twice and left the offset past the end of the file, so the next read saw "the rollout file shrank" and distrusted the session for good: everything from other people was held and every release refused until Codex restarted. Overlapping reads could also garble a turn context. Refreshes now queue.
