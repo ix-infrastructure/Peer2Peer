@@ -4,7 +4,7 @@ All five npm packages (`@peer2peer/core`, `relay`, `codex-bridge`, `cli` and `ex
 
 ## 0.1.5
 
-A security release. `ws` is updated to fix a memory-exhaustion DoS that any client could aim at a relay (and a relay at a client). Also in it: a Codex bridge race that could hold every message, circle joins after an unblock, and a faster, harder-to-flood relay. Nothing changes on the wire. One clarification: when a send breaks a rate limit and is also malformed, a relay may now answer either `rate-limited` or `bad-envelope` (see docs/protocol.md, review log R-L1). 0.1.5 clients interoperate in both directions with 0.1.4 and 0.1.3, which the cross-version matrix checks.
+A security release. `ws` is updated to fix a memory-exhaustion DoS that any client could aim at a relay (and a relay at a client). Also in it: a Codex bridge race that could hold every message, circle joins after an unblock, and a faster, harder-to-flood relay. Nothing changes on the wire. One clarification: when a send breaks a rate limit and is also malformed, a relay may now answer `rate-limited` (or `undeliverable`) instead of `bad-envelope` (see docs/protocol.md, review log R-L1). 0.1.5 clients interoperate in both directions with 0.1.4 and 0.1.3, which the cross-version matrix checks.
 
 ### Upgrade
 
