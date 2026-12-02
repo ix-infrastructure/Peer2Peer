@@ -35877,6 +35877,7 @@ var RolloutReader = class {
   untrusted;
   ever = /* @__PURE__ */ new Set();
   typed = 0;
+  reading = Promise.resolve();
   constructor(codexHome, threadId, now = Date.now) {
     this.codexHome = codexHome;
     this.threadId = threadId;
@@ -35887,7 +35888,17 @@ var RolloutReader = class {
     this.last = { mode: {}, seq: this.seq, untrusted: this.untrusted };
     return this.last;
   }
-  async refresh() {
+  /**
+   * One read at a time: callers overlap (a tool call, an incoming message, a release request), and two
+   * reads from the same offset would count every line twice and leave the offset past the file's end.
+   * Each caller waits for the read before it, then reads whatever is new since.
+   */
+  refresh() {
+    const next = this.reading.then(() => this.readNew());
+    this.reading = next.catch(() => null);
+    return next;
+  }
+  async readNew() {
     if (this.untrusted)
       return this.last;
     if (!this.path) {

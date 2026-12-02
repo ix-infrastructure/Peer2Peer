@@ -391,6 +391,25 @@ describe("M3: the trusted mode comes from the thread's own rollout file", () => 
     expect(second?.writableEver).toBe("all");
   });
 
+  it("overlapping refreshes (a tool call, an incoming message, a release request at once) read each line once", async () => {
+    const home = tmp("codex-home-");
+    const day = join(home, "sessions", "2026", "10", "21");
+    mkdirSync(day, { recursive: true });
+    const thread = "019a0000-0000-7000-8000-0000000000c1";
+    const file = join(day, `rollout-x-${thread}.jsonl`);
+    const typed = JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "fix the login form" } });
+    writeFileSync(file, `${sessionMeta(thread)}\n${turnContext("on-request", "read-only", "t1")}\n${typed}\n`);
+    const reader = new RolloutReader(home, thread);
+    const all = await Promise.all([reader.refresh(), reader.refresh(), reader.refresh()]);
+    for (const one of all) expect(one).toMatchObject({ seq: 1, typed: 1, mode: { approval: "on-request", sandbox: "read-only" } });
+    expect(all[2]?.untrusted).toBeUndefined();
+    // Read once, not three times: the file hasn't "shrunk" below what was read, and the next turn context is seq 2.
+    appendFileSync(file, `${turnContext("never", "danger-full-access", "t2")}\n`);
+    const next = await Promise.all([reader.refresh(), reader.refresh()]);
+    for (const one of next) expect(one).toMatchObject({ seq: 2, typed: 1, mode: { approval: "never" } });
+    expect(next[1]?.untrusted).toBeUndefined();
+  });
+
   it("M1: only prompts the person typed count (the rollout's user messages), never wrappers or the bridge's own queued pointer", async () => {
     const home = tmp("codex-home-");
     const day = join(home, "sessions", "2026", "11", "05");
