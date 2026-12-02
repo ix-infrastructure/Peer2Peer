@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { HEADERS_TIMEOUT_MS, REQUEST_TIMEOUT_MS } from "../server.js";
 import { SqliteStore } from "../sqlite-store.js";
-import { authed, crypto, makeCap, makeDevice, makeEnvelope, makeIdentity, sleep, startRelay, T0, type Device, type TestRelay } from "./helpers.js";
+import { authed, crypto, makeCap, makeDevice, makeEnvelope, makeIdentity, sleep, startRelay, T0, type Device, type TestClient, type TestRelay } from "./helpers.js";
 
 let r: TestRelay;
 afterEach(async () => {
@@ -41,7 +41,7 @@ async function parked(n: number, per: number) {
   for (const o of out) {
     while (o.rids.length < per) o.rids.push((await o.c.next((f) => f.t === "env")).rid as string);
   }
-  return { sc, receivers: out };
+  return { sc, sender, receivers: out };
 }
 
 describe("acks: applied together, once per event-loop turn", () => {
@@ -280,5 +280,90 @@ describe("first contacts past their limits", () => {
     }
     expect(codes).toEqual(["sent", "sent", "rate-limited", "rate-limited", "rate-limited", "undeliverable"]);
     expect(verified).toBe(2);
+  });
+});
+
+describe("acks not yet flushed never count against limits", () => {
+  // The relay's size of one test envelope (they are all within a byte or two of each other).
+  const envBytes = () => {
+    const nowSec = Math.floor(T0 / 1000);
+    return makeEnvelope(makeDevice(makeIdentity(), nowSec), to(makeDevice(makeIdentity(), nowSec))).length;
+  };
+  const queueAcks = (receivers: { d: Device; rids: string[] }[]) => {
+    const rel = internals();
+    for (const o of receivers) {
+      const conn = [...rel.conns].find((c: any) => c.auth?.did === o.d.did);
+      rel.onAck(conn, conn.auth, { t: "ack", rids: o.rids }, undefined);
+    }
+  };
+  /**
+   * Queues the receivers' acks and, in the same turn (before any flush can run), has the sender
+   * send to a newcomer: what onFrame does for an ack frame and a send frame arriving together.
+   */
+  async function acksThenSend(sc: TestClient, sender: Device, receivers: { d: Device; rids: string[] }[]) {
+    const carol = makeDevice(makeIdentity(), r.nowSec());
+    (await authed(r, carol)).close();
+    const frame = { t: "send", id: "s1", to: carol.identity.userId, tdid: carol.did, env: makeEnvelope(sender, to(carol)), cap: makeCap(carol, r.nowSec()).jws };
+    const rel = internals();
+    const reply = sc.next((f) => f.id === "s1");
+    queueAcks(receivers);
+    expect(rel.pendingAckRids).toBe(receivers.reduce((a, o) => a + o.rids.length, 0));
+    const conn = [...rel.conns].find((c: any) => c.auth?.did === sender.did);
+    rel.onSend(conn, conn.auth, frame, "s1");
+    // Synchronously, before any flush: the acked envelopes are gone with the send's own commit.
+    expect(rel.pendingAckRids).toBe(0);
+    expect(r.store.counts().envelopes).toBe(1);
+    return reply;
+  }
+
+  it("a send applies them in its own transaction first, so nothing is evicted for bytes already acked", async () => {
+    const e = envBytes();
+    r = await startRelay({ limits: { storeMaxBytes: Math.floor(3.5 * e), storeHardMaxBytes: 100 * e } });
+    const { sc, sender, receivers } = await parked(1, 3);
+    // A fourth envelope: 4 × e is over the 3.5 × e quota only if the three acked ones still count.
+    expect((await acksThenSend(sc, sender, receivers)).t).toBe("sent");
+    expect(r.relay.metrics.get("envelopes_evicted")).toBe(0);
+    expect(internals().storedBytes).toBe(r.store.envelopeTotals().bytes);
+  });
+
+  it("the hard ceiling settles them before refusing a send", async () => {
+    const e = envBytes();
+    r = await startRelay({ limits: { storeMaxBytes: Math.floor(3.4 * e), storeHardMaxBytes: Math.floor(3.5 * e) } });
+    const { sc, sender, receivers } = await parked(1, 3);
+    expect((await acksThenSend(sc, sender, receivers)).t).toBe("sent");
+  });
+
+  it("a failed flush is retried once", async () => {
+    r = await startRelay();
+    const { receivers } = await parked(1, 2);
+    const tx = r.store.transaction.bind(r.store);
+    let failures = 1;
+    r.store.transaction = ((fn: () => unknown) => {
+      if (failures-- > 0) throw new Error("disk hiccup");
+      return tx(fn);
+    }) as typeof r.store.transaction;
+    queueAcks(receivers);
+    await tick();
+    await tick();
+    expect(r.store.counts().envelopes).toBe(0);
+    expect(r.logs.some((l) => l.includes("ack failed"))).toBe(false);
+  });
+
+  it("a flush that fails twice drops its acks (redelivered later) and re-reads the byte counter", async () => {
+    r = await startRelay();
+    const { receivers } = await parked(1, 2);
+    const tx = r.store.transaction.bind(r.store);
+    r.store.transaction = (() => {
+      throw new Error("disk gone");
+    }) as typeof r.store.transaction;
+    internals().storedBytes = 1;
+    queueAcks(receivers);
+    await tick();
+    await tick();
+    r.store.transaction = tx;
+    expect(r.logs.some((l) => l.includes("ack failed"))).toBe(true);
+    expect(internals().pendingAckRids).toBe(0);
+    expect(r.store.counts().envelopes).toBe(2);
+    expect(internals().storedBytes).toBe(r.store.envelopeTotals().bytes);
   });
 });

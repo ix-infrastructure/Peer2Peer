@@ -1528,6 +1528,8 @@ export class Relay {
     // last resort: normally eviction keeps the store under storeMaxBytes.
     const src = this.srcTag(conn.ip);
     const quota = (): ErrorCode | undefined => {
+      // Acked bytes waiting for their flush don't count against the hard ceiling: settle them first.
+      if (this.storedBytes + size > this.config.limits.storeHardMaxBytes) while (this.pendingAcks.size > 0) this.flushAcks();
       if (this.storedBytes + size > this.config.limits.storeHardMaxBytes) return "undeliverable";
       if (!this.limiters.sourceAccepted.has(conn.ip, size)) return "rate-limited";
       return undefined;
@@ -1604,25 +1606,31 @@ export class Relay {
    */
   private storeAndDeliver(to: string, tdid: string, env: string, size: number, now: number, src: string): void {
     const L = this.config.limits;
+    // Acks waiting for their flush are applied first, in this same transaction (one commit), so
+    // the quotas and eviction below never count bytes a receiver already acked.
+    const acks = this.takeAcks(Infinity);
     try {
       this.store.transaction(() => {
+        const acked = this.applyAcks(acks);
         let evicted = 0;
         // N-M2: a source over its stored-bytes share loses its own oldest first.
         const forSource = this.store.sourceBytes(src) + size - L.sourceMaxBytes;
         if (forSource > 0) evicted += this.store.evictSource(src, forSource);
         const forRecipient = this.store.bytesForRecipient(to) + size - L.recipientMaxBytes;
         if (forRecipient > 0) evicted += this.store.evictRecipient(to, forRecipient, this.evictPolicy(L.recipientMaxBytes, src));
-        const global = this.storedBytes - evicted + size - L.storeMaxBytes;
+        const global = this.storedBytes - acked - evicted + size - L.storeMaxBytes;
         if (global > 0) evicted += this.store.evictGlobal(global, this.evictPolicy(L.storeMaxBytes, src));
         const { droppedBytes } = this.store.putEnvelope(
           { to, tdid, env, size, receivedAt: now, src },
           { maxEnvelopes: L.mailboxEnvelopes, maxBytes: L.mailboxBytes },
         );
-        this.storedBytes = Math.max(0, this.storedBytes - evicted + size - droppedBytes);
+        this.storedBytes = Math.max(0, this.storedBytes - acked - evicted + size - droppedBytes);
         if (evicted > 0) this.metrics.inc("envelopes_evicted");
       });
     } catch (e) {
       this.log.error("store failed", { error: (e as Error).message });
+      // The acks rolled back with it: they go back to the queue for their own flush.
+      this.requeueAcks(acks);
       return;
     }
     for (const c of this.byMailbox.get(mboxKey(to, tdid)) ?? []) this.pump(c);
@@ -1691,34 +1699,73 @@ export class Relay {
 
   /**
    * Deletes acked envelopes: the acks queued since the last flush, in one transaction of at
-   * most ACK_FLUSH_RIDS rids, then yields if more are waiting. Until then an acked envelope is
-   * still stored, so at worst a reconnecting client gets it again (§5.4 redelivery; its replay
-   * window drops it).
+   * most ACK_FLUSH_RIDS rids, then yields if more are waiting. A stored envelope applies
+   * whatever is waiting first, in its own transaction (storeAndDeliver), and the hard ceiling
+   * settles them before refusing, so no limit or eviction counts acked bytes. Until applied, an
+   * acked envelope is still stored, so at worst a reconnecting client gets it again (§5.4
+   * redelivery; its replay window drops it).
    */
   private flushAcks(): void {
     if (this.ackFlush) clearImmediate(this.ackFlush);
     this.ackFlush = undefined;
+    const batch = this.takeAcks(ACK_FLUSH_RIDS);
+    if (this.pendingAcks.size > 0) this.ackFlush = setImmediate(() => this.flushAcks());
+    if (batch.length === 0) return;
+    // A failed flush is retried once; then its acks are dropped (the envelopes are redelivered,
+    // §5.4) and the byte counter is re-read from the store, so it never keeps counting them.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        let bytes = 0;
+        this.store.transaction(() => {
+          bytes = this.applyAcks(batch);
+        });
+        this.storedBytes = Math.max(0, this.storedBytes - bytes);
+        return;
+      } catch (e) {
+        if (attempt < 2) continue;
+        this.log.error("ack failed; the acked envelopes will be redelivered", { error: (e as Error).message });
+        try {
+          this.storedBytes = this.store.envelopeTotals().bytes;
+        } catch {}
+        return;
+      }
+    }
+  }
+
+  /** Removes up to `max` waiting rids from the ack queue, as a batch for applyAcks. */
+  private takeAcks(max: number): { iss: string; did: string; rids: number[] }[] {
     const batch: { iss: string; did: string; rids: number[] }[] = [];
     let n = 0;
     for (const [key, a] of this.pendingAcks) {
-      if (n >= ACK_FLUSH_RIDS) break;
-      const take = a.rids.length <= ACK_FLUSH_RIDS - n ? a.rids : a.rids.splice(0, ACK_FLUSH_RIDS - n);
+      if (n >= max) break;
+      const take = a.rids.length <= max - n ? a.rids : a.rids.splice(0, max - n);
       if (take === a.rids) this.pendingAcks.delete(key);
       batch.push({ iss: a.iss, did: a.did, rids: take });
       n += take.length;
     }
     this.pendingAckRids -= n;
-    if (this.pendingAcks.size > 0) this.ackFlush = setImmediate(() => this.flushAcks());
-    try {
-      let bytes = 0;
-      this.store.transaction(() => {
-        for (const a of batch) bytes += this.store.ackEnvelopes(a.iss, a.did, a.rids).bytes;
-      });
-      this.storedBytes = Math.max(0, this.storedBytes - bytes);
-    } catch (e) {
-      this.log.error("ack failed", { error: (e as Error).message });
-    }
+    return batch;
   }
+
+  /** Deletes a batch of acked envelopes, each scoped to its mailbox; inside a transaction. Returns the bytes freed. */
+  private applyAcks(batch: readonly { iss: string; did: string; rids: number[] }[]): number {
+    let bytes = 0;
+    for (const a of batch) bytes += this.store.ackEnvelopes(a.iss, a.did, a.rids).bytes;
+    return bytes;
+  }
+
+  /** Puts a batch back at the front of the queue (its transaction rolled back), for the next flush. */
+  private requeueAcks(batch: readonly { iss: string; did: string; rids: number[] }[]): void {
+    for (const a of batch) {
+      const key = mboxKey(a.iss, a.did);
+      const q = this.pendingAcks.get(key);
+      if (q) q.rids.unshift(...a.rids);
+      else this.pendingAcks.set(key, { iss: a.iss, did: a.did, rids: [...a.rids] });
+      this.pendingAckRids += a.rids.length;
+    }
+    this.ackFlush ??= setImmediate(() => this.flushAcks());
+  }
+
 
   // -------------------------------------------------------------------------
   // §5.3 revoke
