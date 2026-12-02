@@ -2,7 +2,17 @@
 
 All five npm packages (`@peer2peer/core`, `relay`, `codex-bridge`, `cli` and `ext-ix`) and the Claude Code mod are released together and always carry the same version. [docs/releasing.md](docs/releasing.md) describes how a release is made.
 
-## Unreleased
+## 0.1.4
+
+Agent sandboxes set up for you, keys in the OS keychain, a Codex bridge that reads newer Codex versions, and identity-history and rotation hardening. Nothing changes on the wire: 0.1.4 clients interoperate in both directions with 0.1.3 and 0.1.2, which the cross-version matrix ([docs/compatibility.md](docs/compatibility.md)) checks against the previous two releases, as committed at their tags and as npm installs them.
+
+### Upgrade
+
+- Install with the one-line installers once they're pinned to 0.1.4, or `npm i -g @peer2peer/cli@0.1.4 @peer2peer/ext-ix@0.1.4`. The Claude Code mod ships matching copies of both. Each package depends on exactly `0.1.4` of the others.
+- **Sandbox your agents.** Run `p2p sandbox enable` (or `p2p setup --sandbox`) in your own terminal: it shows what it would add to each installed agent's config and asks first. Until you do (unless you already declined in `p2p setup`), the Claude Code mod reminds you once, in a toast. Turning Claude Code's sandbox on also confines its Bash commands' writes to the project and their network to hosts you allow, and the agent's own shell can no longer run `p2p` (the mod's and the bridge's tools keep working). Undo it with the backup next to each file, or by removing the lines it shows.
+- **Codex 0.169.0 and later:** the bridge now sees the session's sandbox again, so messages from other people are no longer all held. Nothing to do but upgrade.
+- **Keys in the OS keychain are opt-in.** Files stay the default. Save your backup phrase first (`p2p backup show`), then run `p2p keys backend keychain` yourself; see [docs/security/threat-model.md](docs/security/threat-model.md#keys-in-the-os-keychain) for what it does and doesn't protect.
+- `p2p identity rotate` now takes a lock (`<home>/rotation.lock`); a second run while one is in progress is refused with `rotation_in_progress`.
 
 ### Security
 

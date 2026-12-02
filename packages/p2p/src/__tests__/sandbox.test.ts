@@ -515,7 +515,7 @@ describe("p2p setup offers it once", () => {
 
   it("asks at the person's terminal, writes on Enter, and doesn't ask again", async () => {
     const p = person();
-    const env = { ...p.env, P2P_RELAY_TRANSPORT: tr, PATH: "/nonexistent-p2p-test" };
+    const env = { ...p.env, P2P_RELAY_TRANSPORT: tr, PATH: join(p.home, "bin") }; // the bwrap/socat stand-ins only: no Ix
     expect((await run(["init", "--name", "ann", "--relay", R, "--yes", "--json"], env)).code).toBe(0);
     const first = await setupAt(env, "");
     expect(first.asked.length).toBe(2);
@@ -528,7 +528,7 @@ describe("p2p setup offers it once", () => {
 
   it("a no is remembered; --sandbox asks again; never inside an agent's session or from a front end", async () => {
     const p = person();
-    const env = { ...p.env, P2P_RELAY_TRANSPORT: tr, PATH: "/nonexistent-p2p-test" };
+    const env = { ...p.env, P2P_RELAY_TRANSPORT: tr, PATH: join(p.home, "bin") }; // the bwrap/socat stand-ins only: no Ix
     expect((await run(["init", "--name", "ben", "--relay", R, "--yes", "--json"], env)).code).toBe(0);
     const no = await setupAt(env, "n");
     expect(no.asked.length).toBe(2);
