@@ -356,18 +356,31 @@ export class TestClient {
     this.ws.send(typeof f === "string" ? f : JSON.stringify(f));
   }
 
-  /** Sends a frame carrying `id` and resolves with the reply that echoes it. */
-  async request(f: Frame): Promise<Frame> {
-    const id = f.id ?? `r${Math.random().toString(36).slice(2)}`;
-    const reply = this.next((x) => x.id === id);
-    this.send({ ...f, id });
+  private sendWithReply(frame: Frame, pred: (f: Frame) => boolean): Promise<Frame> {
+    const before = this.waiters.length;
+    const reply = this.next(pred);
+    try {
+      this.send(frame);
+    } catch (e) {
+      reply.catch(() => {});
+      const err = e instanceof Error ? e : new Error(String(e));
+      for (const w of this.waiters.splice(before)) w.reject(err);
+      throw e;
+    }
     return reply;
   }
 
+  /** Sends a frame carrying `id` and resolves with the reply that echoes it. */
+  async request(f: Frame): Promise<Frame> {
+    const id = f.id ?? `r${Math.random().toString(36).slice(2)}`;
+    return this.sendWithReply({ ...f, id }, (x) => x.id === id);
+  }
+
   async auth(device: Device, relay = this.hello.relay as string): Promise<Frame> {
-    const reply = this.next((f) => f.t === "ok" || f.t === "error");
-    this.send({ t: "auth", cert: device.cert, sig: authSig(device, relay, this.hello.nonce) });
-    return reply;
+    return this.sendWithReply(
+      { t: "auth", cert: device.cert, sig: authSig(device, relay, this.hello.nonce) },
+      (f) => f.t === "ok" || f.t === "error",
+    );
   }
 
   /** Collects `env` frames for `ms` milliseconds. */
