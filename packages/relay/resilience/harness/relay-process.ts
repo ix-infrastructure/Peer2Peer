@@ -25,6 +25,8 @@ export interface DebugStats {
   maps: { byMailbox: number; byIss: number; perIp: number; limiterKeys: Record<string, number> };
   links: { open: number; reservedBytes: number };
   storedBytes: number;
+  /** #138: bytes read from clients and not yet handled, and the connections paused for them. */
+  inbound?: { heldBytes: number; budgetBytes: number; parked: number; draining: number; pauses: number; desyncs: number };
   store?: { envelopes: number; envelopeBytes: number; devices: number; identityDocs: number };
 }
 

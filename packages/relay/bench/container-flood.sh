@@ -1,0 +1,60 @@
+#!/bin/sh
+# Copyright 2026 Ix Infrastructure Inc.
+#
+# Replays the near-limit frame flood of load.mjs against a relay inside a
+# container with deploy/relay/compose.yaml's limits (512 MB memory, no swap,
+# 1 CPU) on Linux, where kernel socket buffers count toward the limit and an
+# overrun is an OOM kill rather than a number. docs/relay-capacity.md has the
+# results.
+#
+#   (cd packages/core && npm ci && npm run build)
+#   cd packages/relay && npm ci && npm run build
+#   sh bench/container-flood.sh                       # compose.yaml's TCP receive buffers
+#   SYSCTL= sh bench/container-flood.sh               # the kernel's default buffers
+#   REPO=/path/to/another/checkout sh bench/container-flood.sh   # another build of the relay (e.g. main)
+#
+# The driver (container-flood.mjs) runs in a second container that shares the
+# relay container's network namespace, so nothing but loopback is in the
+# path and nothing listens outside it. Both containers are removed at the end.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "${REPO:-$here/../../..}" && pwd)
+IMAGE=${IMAGE:-node:22.23.2-bookworm-slim@sha256:48e4b67d85f87bd551df43704e24d252f56cc5f8e9718841aace50f19948f0f9}
+SYSCTL=${SYSCTL-net.ipv4.tcp_rmem=4096 16384 32768}
+NAME=p2p-relay-flood-$$
+SAMPLES=$(mktemp)
+
+cleanup() {
+  [ -n "${SAMPLER:-}" ] && kill "$SAMPLER" 2>/dev/null || true
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  rm -f "$SAMPLES"
+}
+trap cleanup EXIT INT TERM
+
+docker run -d --name "$NAME" -m 512m --memory-swap 512m --cpus 1.0 ${SYSCTL:+--sysctl "$SYSCTL"} \
+  -e PORT=8080 -e HOST=127.0.0.1 -e METRICS_HOST=127.0.0.1 -e METRICS_PORT=9464 -e DEBUG_STATS=1 -e TRUST_PROXY=1 \
+  -e DB_PATH=/tmp/relay.db -e RELAY_URL=wss://relay.load.test/v3 -e LOG_LEVEL=warn \
+  -v "$REPO:/app:ro" "$IMAGE" node /app/packages/relay/dist/bin.js >/dev/null
+i=0
+until docker exec "$NAME" node -e "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))" >/dev/null 2>&1; do
+  i=$((i + 1))
+  [ "$i" -lt 50 ] || { echo "relay did not start" >&2; docker logs "$NAME" >&2; exit 1; }
+done
+
+# The container's own memory accounting (cgroup v2), sampled for as long as it runs.
+(
+  while out=$(docker exec "$NAME" sh -c 'echo "current=$(cat /sys/fs/cgroup/memory.current) $(grep -E "^(anon|sock) " /sys/fs/cgroup/memory.stat | tr " " "=" | tr "\n" " ")"' 2>/dev/null); do
+    case $out in current=*) echo "$out" >>"$SAMPLES" ;; *) break ;; esac
+  done
+) &
+SAMPLER=$!
+
+# The driver comes from this checkout (its relay package mounted whole, for node_modules), whichever relay REPO holds.
+docker run --rm --network "container:$NAME" -v "$here/../../..:/driver:ro" "$IMAGE" \
+  node /driver/packages/relay/bench/container-flood.mjs 8080 9464 20 || true
+
+kill "$SAMPLER" 2>/dev/null || true
+SAMPLER=
+echo "cgroup peak (MiB): $(awk '{ for (i = 1; i <= NF; i++) { split($i, a, "="); if (a[2] > m[a[1]]) m[a[1]] = a[2] } } END { for (k in m) printf "%s %d  ", k, m[k] / 1048576 }' "$SAMPLES")"
+echo "container: $(docker inspect -f 'running={{.State.Running}} oomKilled={{.State.OOMKilled}}' "$NAME")"

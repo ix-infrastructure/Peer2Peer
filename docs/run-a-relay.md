@@ -230,6 +230,7 @@ The defaults are the protocol's (§5.4, §5.7). A relay MAY be stricter, and it 
 | `LIMIT_MAX_UNAUTH_PER_IP` | 8 | Unauthenticated connections per source IP. |
 | `LIMIT_MAX_CONNECTIONS_PER_ISS` | 16 | Connections per user. |
 | `LIMIT_FRAMES_PER_CONN_PER_MINUTE` | 600 | Frames of any kind, per connection. |
+| `LIMIT_INBOUND_BUFFER_BYTES` | 1/32 of memory, 4–32 MiB (`0`) | Bytes read from clients and not yet handled, across all connections. Past it, the relay pauses reading from the connections holding the most. See "Inbound buffer budget" below. |
 | `LIMIT_SEND_BYTES_PER_CONN_PER_MINUTE` / `LIMIT_SEND_BYTES_PER_IP_PER_MINUTE` | 8 MiB / 32 MiB | Envelope bytes a connection, and a source IP, may send per minute. |
 | `LIMIT_STORE_MAX_BYTES` | 4 GiB | Target for total envelope bytes on disk. Past it, the relay evicts by source: the sending IP that holds the most bytes loses the oldest envelopes of its largest mailbox first. A flood churns the flooder's own envelopes instead of refusing everyone or pushing out other people's mail. The sender of the envelope being stored pays first once its group is over its fair share (the quota divided by the number of sending addresses, and at least 1/16 of the quota); otherwise the largest group goes, whether it was stored before or after a restart. An honest sender is under its share, so it never pushes out its own older mail. A flood, renewed after a restart or spread across many addresses, therefore eats its own data before anyone's parked mail. Size it to your disk. |
 | `LIMIT_STORE_HARD_MAX_BYTES` | 5 GiB | Last resort: if eviction can't keep up, sends past this are answered `undeliverable`. |
@@ -279,6 +280,13 @@ The trade-off is that a single abuser holding one IPv4 address gets the same roo
 
 If you know your users never share addresses (a small private community), lower the IPv4 values. If you serve a very large campus from one address, raise them. Device bindings past the global cap evict the least recently seen idle ones.
 
+**Inbound buffer budget.** A connection may be partway through sending a frame of up to 96 KiB, and the relay holds what it has read until the frame is handled. `LIMIT_INBOUND_BUFFER_BYTES` bounds the total across connections:
+- **Default** (`0`): 1/32 of the relay's memory, between 4 and 32 MiB. The memory is the container's limit when there is one (cgroup), otherwise the machine's RAM, so a 512 MB container gets 16 MiB. Honest traffic needs far less: at 600 near-maximum envelopes a second, about 0.2 MB is in flight. Set a number of bytes to override it.
+- **Past the budget,** the relay stops reading from each connection that holds more than 16 KiB, so TCP slows its sender down. Nothing is refused and nothing changes on the wire. A connection holding less (a message, an ack) is never paused, so honest small sends get through however many connections flood.
+- **Paused connections take turns,** 16 at a time, each finishing the frame it is in. Turns go round-robin across source addresses (IPv6 /64s), so 1,000 connections from a few addresses get no more turns than one connection from another. A large send from an honest user during such a flood is delayed until its turn, not refused.
+- **Not in the budget:** what each paused connection had already read (up to about two socket reads, which smaller kernel buffers shrink), and the kernel's own socket buffers. **In a container, the kernel's TCP buffers count toward the memory limit.** With the kernel defaults, a flood of near-limit frames from 1,280 connections takes a 512 MB container to an OOM kill in under a second, with or without the budget. Cap them with `net.ipv4.tcp_rmem` (`deploy/relay/compose.yaml` sets `4096 16384 32768`; with `docker run`, `--sysctl net.ipv4.tcp_rmem="4096 16384 32768"`). The relay only talks to a proxy on the same machine, so small buffers cost no throughput. Measurements: [relay-capacity.md](relay-capacity.md#6-inbound-buffer-budget).
+- **Metrics:** `p2p_relay_inbound_buffered_bytes`, `p2p_relay_inbound_budget_bytes`, `p2p_relay_inbound_paused_connections` and `p2p_relay_inbound_pauses_total`. A budget that stays full during normal traffic means it is too small for your load.
+
 **Under spam,** raise `POW_BITS` first. Each extra bit doubles a stranger's cost to send a first contact, and it costs friends nothing, because they hold capabilities. 16–20 bits is a few hundred milliseconds to a few seconds on a laptop.
 
 ## Discovery: `/.well-known/p2p-relay.json`
@@ -302,7 +310,7 @@ This is how communities find and compare relays. Keep the contact and the policy
 ## Operations
 
 - **Health:** `GET /healthz` returns `{"ok":true}`, or 503 while shutting down or when the database is unreachable. The optional Docker image has a `HEALTHCHECK`.
-- **Metrics:** `GET /metrics` on the metrics listener (above) serves Prometheus text: connections, auth results, sends by wire result, envelopes expired, identity publishes, link operations, and stored totals refreshed at most once a minute.
+- **Metrics:** `GET /metrics` on the metrics listener (above) serves Prometheus text: connections, auth results, sends by wire result, envelopes expired, identity publishes, link operations, inbound buffer use and paused connections, and stored totals refreshed at most once a minute.
 - **Shutdown:** `SIGTERM` closes every connection with code 1001, then closes the database. Clients reconnect to their other relays and come back. Nothing un-acked is lost.
 - **Upgrades:** stop, replace and start. The schema is versioned, and a relay refuses to start on a database schema it doesn't understand.
 - **Startup:** the relay first rebuilds its byte counters, in small steps, and only then accepts connections. A large store adds a few seconds to startup.

@@ -2,7 +2,7 @@
 
 How much one Peer2Peer relay handles, where it stops, and what an attacker can do to it, measured with the load bench in [`packages/relay/bench`](../packages/relay/bench/load.mjs). Every number here comes from one laptop and a relay on 127.0.0.1. Read them as orders of magnitude and as a baseline to compare against, not as a promise for your hardware.
 
-**In one paragraph.** One relay process holds 5,000 authenticated connections, as many as the test client could open, in about 160 MB (7 KB of heap, roughly 23 KB of RSS each). It authenticates about 450 new devices a second. It delivers about 2,000 small envelopes a second end to end with p99 under 3 ms, and 600 near-maximum (63 KiB) envelopes a second with p99 under 5 ms. It stores a million queued envelopes without its write latency moving, and drains them at about 88,000 a second. Every limit we pushed held, and nothing crashed it. Two attacks still hurt honest users badly, and both are follow-ups: envelopes over 16 KiB with bad signatures from 50 addresses, and many connections each sending near-limit frames. A relay is one JavaScript thread, so the ceiling is CPU, and SQLite commits and signature checks are where the CPU goes.
+**In one paragraph.** One relay process holds 5,000 authenticated connections, as many as the test client could open, in about 160 MB (7 KB of heap, roughly 23 KB of RSS each). It authenticates about 450 new devices a second. It delivers about 2,000 small envelopes a second end to end with p99 under 3 ms, and 600 near-maximum (63 KiB) envelopes a second with p99 under 5 ms. It stores a million queued envelopes without its write latency moving, and drains them at about 88,000 a second. Every limit we pushed held, and nothing crashed it. One attack still hurts honest users badly and is a follow-up: envelopes over 16 KiB with bad signatures from 50 addresses. Many connections each sending near-limit frames used to take the relay past its 512 MB container. A global budget for inbound frame bytes, with small kernel TCP buffers, now keeps that flood at about 270 MB in the 512 MB container, with the honest canary's p99 under 80 ms (§6, #138). A relay is one JavaScript thread, so the ceiling is CPU, and SQLite commits and signature checks are where the CPU goes.
 
 ## The machine and the method
 
@@ -20,6 +20,8 @@ node bench/load.mjs                         # everything, about 20 minutes
 node bench/load.mjs --quick                 # a smoke run, a few minutes
 node bench/load.mjs --only throughput --sizes 1024 --rates 1000,2000,3000 --cpu-prof /tmp/prof
 node bench/load.mjs --only abuse --attacks first-contact,auth --json out.json
+node bench/load.mjs --only abuse --attacks near-limit --inbound-budget 16777216
+sh bench/container-flood.sh                 # §6: the near-limit flood in a 512 MB Linux container (Docker)
 ```
 
 - **The relay** is a child process (`bench/relay-child.mjs`): `dist/`, bound to 127.0.0.1 on a random port, with a fresh temp database, `TRUST_PROXY=1` and `DEBUG_STATS=1`. It refuses to start on any other address. Over IPC it reports memory, CPU time and internal map sizes. It also times the store's hot calls (the write transaction including its COMMIT, `putEnvelope`, `envelopesAfter`, per-envelope ack, expiry batches), and it can move its clock forward (7-day expiry) and run a sweep on demand. Everything it starts is killed, and its directory is deleted, when the scenario ends.
@@ -120,7 +122,7 @@ Each attack runs for 20 s against a relay with default limits. Meanwhile a canar
 | Auth flood, 400 IPv6 /64s, unseen valid certificates | 3,549 in 20 s (paced by the client) | 3 / 7 ms | 43% CPU: **2.4 ms per attempt** |
 | Auth flood, 400 /64s, unseen certificates with a bad signature | All refused | 3 / 6 ms | 41% CPU: also 2.4 ms per attempt |
 | Oversized frames (1 MiB), 20 addresses reconnecting | Every one closed 1009 at the 96 KiB cap | 3 / 6 ms | 38% CPU |
-| **Near-limit garbage (95 KiB JSON), 20 addresses × 64 authenticated** | Every frame refused `bad-envelope` | 134 / 225 ms | 149% CPU, **RSS 660 MB** |
+| **Near-limit garbage (95 KiB JSON), 20 addresses × 64 authenticated** | Every frame refused `bad-envelope`. Since #138, reads pause past the inbound budget (§6) | 134 / 225 ms; since #138, 5 / 41 ms | 149% CPU, **RSS 660 MB**; since #138, 86% CPU, 576 MB on macOS, 270 MB in the Linux container (§6) |
 | Idle unauthenticated WebSockets, 300 addresses × 8 | The 2,000 global cap: the oldest went (4008), at most 8 per address | 8 / 192 ms | 19% CPU |
 | Slow HTTP headers, 2,000 raw sockets from one address | All 2,000 closed by the relay within the window (after this PR: 10 s, was 60 s) | 7 / 14 ms | 3% CPU |
 | Many connections from one IPv4 address | 120 connects/min, then HTTP 429; 144 held | 6 / 12 ms | 6% CPU |
@@ -128,7 +130,7 @@ Each attack runs for 20 s against a relay with default limits. Meanwhile a canar
 
 The relay never went down, never refused an honest send, and never lost a canary message. Every limit did what [run-a-relay.md](run-a-relay.md#choosing-limits) says. Four attacks still cost honest users a lot, or come close to the 512 MB container:
 - **Large bad signatures** (bold above). Envelopes over 16 KiB are checked with pure-JS Ed25519 (about 1 ms each, plus the decode). That keeps RSS flat under floods of large envelopes, which was resilience #7. But 50 addresses with 8 connections each, inside every per-address budget, keep the relay's one thread busy for seconds. Native verification is about 3× cheaper.
-- **Inbound buffers.** Each connection may hold a frame of up to 96 KiB in flight, and nothing bounds the total. 1,280 connections from 20 addresses sending near-limit frames took RSS to 660 MB, past the 512 MB container: an OOM kill, not a refusal. The first-contact and bad-signature floods reached 425–484 MB.
+- **Inbound buffers** (fixed by #138, §6). Each connection may hold a frame of up to 96 KiB in flight, and nothing bounded the total. 1,280 connections from 20 addresses sending near-limit frames took RSS to 660 MB, past the 512 MB container: an OOM kill, not a refusal. The first-contact and bad-signature floods reached 425–484 MB.
 - **Fresh certificates cost 2.4 ms each**, valid or not, and the per-address auth limits apply per IPv6 /64. One /48 holds 65,536 /64s, so one hosting customer can supply the ~420 attempts a second that fill the relay's CPU. A restart costs the same for every honest device (§1).
 - **Expiry of a big table** (§3) slows honest delivery for as long as it runs.
 
@@ -146,7 +148,36 @@ The relay never went down, never refused an honest send, and never lost a canary
 | A receiver that stops reading while 628 MB of 63 KiB envelopes are sent at it | RSS 359 MB, heap 45 MB: backpressure holds, the rest waits on disk |
 | Peak over the whole run | **RSS 363 MB, under 512 MB; heap 88 MB; up throughout** |
 
-Honest load, even at saturation, fits the container. The near-limit-frame attack in §4 (660 MB) would not.
+Honest load, even at saturation, fits the container. The near-limit-frame attack in §4 (660 MB) did not, until #138 (§6).
+
+## 6. Inbound buffer budget
+
+[#138](https://github.com/ix-infrastructure/Peer2Peer/issues/138) bounds the bytes the relay has read from clients and not yet handled ([run-a-relay.md](run-a-relay.md#choosing-limits), "Inbound buffer budget"; `src/inbound.ts`). The relay counts them exactly, per connection: it follows the WebSocket frame headers in each byte stream, and releases a message's bytes once it has been handled. Past the budget (`LIMIT_INBOUND_BUFFER_BYTES`, by default 1/32 of the memory limit: 16 MiB in a 512 MB container), it pauses reading from each connection that holds more than 16 KiB. Paused connections take turns, 16 at a time and round-robin across source addresses, each finishing the frame it is in. Nothing is refused and nothing changes on the wire.
+
+**The replay.** The §4 attack: 1,280 authenticated connections from 20 addresses, each writing a 95 KiB frame the relay must parse and refuse every 10 ms (up to 1 MiB queued per connection), for 20 s, while the §4 canary (10 honest pairs at one message a second, and a new device every 2 s) measures latency on its own thread.
+
+**In the 512 MB / 1 CPU container, on Linux.** macOS has no cgroups (§5), so `bench/container-flood.sh` runs the relay in a container with `compose.yaml`'s memory and CPU limits, and drives it from a second container in the same network namespace (Docker Desktop, Linux VM, Node 22.23.2). There, the kernel's socket buffers count toward the limit, and an overrun is an OOM kill:
+
+| | Before (`main`) | After (#138) |
+|---|---|---|
+| Kernel default TCP buffers | **OOM-killed** in under a second (cgroup at 475 MB when last read: 336 MB process, 128 MB socket buffers) | **OOM-killed** too (446 MB when last read: 256 MB process, 177 MB socket buffers) |
+| `net.ipv4.tcp_rmem` capped at 32 KiB, as `compose.yaml` now sets | Up, at 447 MB of 512 (RSS 448 MB). Canary p50 652 ms, **p99 1,029 ms**; new devices p99 1.7 s | Up, at **269 MB** (RSS 270 MB; at most 42 MB of frame bytes held, 1,264 connections paused at once). Canary p50 6 ms, **p99 80 ms**; new devices p99 67 ms |
+
+A second run of the last cell gave 221 MB and a canary p99 of 27 ms.
+- **Both parts are needed.** With the kernel's default buffers (autotuned up to 6 MiB per connection), socket memory alone fills the container, whatever the relay does: it can only stop reading, which moves the bytes from its heap into the kernel's buffers. With small buffers and no budget, the relay survives, barely, and honest users wait a second.
+- **The canary was never refused and lost nothing,** before or after. The attacker wrote about as many frames either way (57,000 before, 50,000 after).
+- **What the budget doesn't cover:** each paused connection keeps what it had already read, up to about two socket reads; small kernel buffers make those reads smaller too. Caddy's own memory, in front of the relay, wasn't measured.
+
+**The bench on macOS** (`node bench/load.mjs --only abuse --attacks near-limit`, the §4 table):
+
+| | Canary p50 / p99 | Relay event-loop delay p99 | RSS max |
+|---|---|---|---|
+| Before (`main`) | 123 / 203 ms | 199 ms | 677 MB |
+| After, default budget (32 MiB on this 36 GB machine) | 4.9 / 41 ms | 18 ms | 576 MB |
+| After, `--inbound-budget 16777216` (as in the container) | 3.6 / 8.1 ms | 14 ms | 598 MB |
+
+- **macOS RSS barely moves** because of its allocator, not the relay's data. `vmmap` during the flood showed 107 MB allocated in malloc's small-block zone out of 530 MB resident: 80% fragmentation, freed blocks it keeps until the system needs memory. The relay's own count of frame bytes held stayed under 100 MB (the budget, plus what paused connections had already read). On Linux the same flood stays at 270 MB (above).
+- **Honest delivery** isn't affected: the budget only engages past 16–32 MiB in flight, and 600 near-maximum envelopes a second keep about 0.2 MB in flight. 64 KiB envelopes at 600/s (§2) gave p99 1.49 s before and 1.36 s after, back to back; the machine's load average was 27 at the time, so neither matches §2's 5 ms.
 
 ## What this PR changed
 
@@ -162,7 +193,7 @@ Honest load, even at saturation, fits the container. The near-limit-frame attack
 These need design or review beyond this PR. Each is sized from the numbers above.
 
 1. **Group commit for stored envelopes.** Commits are the largest single cost for small envelopes. Batching puts per transaction measured 108 → 60 µs per envelope (8 or more per transaction). Expect about 1.5× small-envelope throughput. It needs care with the quota and eviction order, and with when `sent` is answered.
-2. **Bound total inbound buffer memory.** Add a global budget for bytes in flight across connections: pause reading past it, or lower `frameBytes` under pressure. Today 1,280 connections sending near-limit frames take RSS to 660 MB, past the container.
+2. ~~**Bound total inbound buffer memory.**~~ Done in #138 (§6).
 3. **Cheaper fresh-certificate checks, and a budget for them.** Unseen certificates cost 2.4 ms each, valid or not. Options: check the native signature before the key-strength check (refusing forgeries 40× cheaper); a global budget for unseen-key verifications that admits already-known devices first; per-/48 auth limits for IPv6; keeping verified keys across restarts.
 4. **Native Ed25519 for envelopes over 16 KiB, with RSS measured.** Native is about 3× cheaper (≈320 µs vs ≈950 µs at 64 KB), and 50 addresses currently stall the relay with large bad signatures. Resilience #7's RSS bound needs re-measuring before switching. A per-address budget for signature failures would help either way.
 5. **Gentler expiry of a big table.** Give the expiry loop a duty cycle (for example a few ms of work, then a few ms idle), so honest delivery stays near its idle latency. Today it is p50 340 ms for the 32 s it takes to expire 870,000 rows.

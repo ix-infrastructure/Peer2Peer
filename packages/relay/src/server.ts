@@ -24,6 +24,7 @@ import { WebSocketServer, WebSocket, type RawData } from "ws";
 import type { RelayConfig } from "./config.js";
 import { createRelayCrypto, type RelayCrypto, type VerifiedCap, type VerifiedDeviceCert, type OuterEnvelope } from "./crypto.js";
 import { IdentityService } from "./identity.js";
+import { defaultInboundBudget, InboundBudget, InboundConn, INBOUND_RESERVE_BYTES, INBOUND_SLOT_MS, INBOUND_SLOTS, SOCKET_READ_BYTES } from "./inbound.js";
 import { LID_RE, LinkMailboxes, type LinkSlot } from "./links.js";
 import { ADMIT_RE, Membership } from "./members.js";
 import { createLogger, redact, type Logger } from "./log.js";
@@ -111,6 +112,8 @@ const DAY_MS = 24 * 3600 * 1000;
 const CAP_STATE_RETENTION_MS = 91 * DAY_MS;
 /** Stop queueing deliveries above this much unsent data per connection. */
 const HIGH_WATER_BYTES = 1024 * 1024;
+/** Socket stream buffers (#138): how much a paused socket may still read ahead (Node's default is 64 KiB). */
+const SOCKET_HIGH_WATER_BYTES = 16 * 1024;
 const DELIVERY_PAGE = 64;
 const HEARTBEAT_MS = 30_000;
 const MAX_ID_LEN = 128;
@@ -186,6 +189,8 @@ interface Conn {
   alive: boolean;
   /** When the client last sent a frame (ms): eviction picks the oldest idle. */
   lastActive: number;
+  /** Its bytes read and not yet handled, in the global inbound budget. */
+  inbound: InboundConn;
 }
 
 export interface RelayOptions {
@@ -284,6 +289,8 @@ export class Relay {
   private readonly pendingAcks = new Map<string, { iss: string; did: string; rids: number[] }>();
   private pendingAckRids = 0;
   private ackFlush?: NodeJS.Immediate;
+  /** Bytes read from clients and not yet handled, across connections (#138, src/inbound.ts). */
+  private readonly inbound: InboundBudget;
 
   constructor(opts: RelayOptions) {
     this.config = opts.config;
@@ -361,6 +368,19 @@ export class Relay {
     this.storedBytes = counts.envelopeBytes;
     this.deviceCount = counts.devices;
     this.cachedCounts = { at: this.now(), counts };
+    this.inbound = new InboundBudget(
+      {
+        budgetBytes: L.inboundBufferBytes > 0 ? L.inboundBufferBytes : defaultInboundBudget(),
+        reserveBytes: INBOUND_RESERVE_BYTES,
+        slots: INBOUND_SLOTS,
+        slotBytes: L.frameBytes + SOCKET_READ_BYTES,
+        slotMs: INBOUND_SLOT_MS,
+      },
+      () => {
+        this.metrics.inc("inbound_meter_desync");
+        this.log.warn("inbound meter lost track of a connection's frames; its bytes are no longer budgeted");
+      },
+    );
     this.registerMetrics();
 
     // F-2: allowSynchronousEvents=false makes ws emit at most one message per
@@ -373,7 +393,7 @@ export class Relay {
     // per-address limit counts it. Node's defaults let it dribble headers for 60 s, checked every
     // 30 s; the relay's requests are small GETs and WebSocket upgrades, so it gets HEADERS_TIMEOUT_MS.
     this.http = createServer(
-      { headersTimeout: HEADERS_TIMEOUT_MS, requestTimeout: REQUEST_TIMEOUT_MS, connectionsCheckingInterval: CONNECTIONS_CHECK_MS },
+      { headersTimeout: HEADERS_TIMEOUT_MS, requestTimeout: REQUEST_TIMEOUT_MS, connectionsCheckingInterval: CONNECTIONS_CHECK_MS, highWaterMark: SOCKET_HIGH_WATER_BYTES },
       (req, res) => this.onHttp(req, res),
     );
     this.http.on("upgrade", (req, socket, head) => this.onUpgrade(req, socket, head));
@@ -645,6 +665,11 @@ export class Relay {
     m.counter("http_requests", "HTTP requests by route");
     m.counter("frames_rejected", "Frames rejected as malformed, unknown or over the frame rate");
     m.counter("circle_put", "Members-only circle-put frames by result");
+    m.counter("inbound_pauses", "Times a connection's socket reads were paused by the inbound buffer budget");
+    m.counter("inbound_meter_desync", "Connections whose frame accounting was lost (never expected)");
+    m.gauge("inbound_buffered_bytes", "Bytes read from clients and not yet handled", () => this.inbound.held);
+    m.gauge("inbound_budget_bytes", "The inbound buffer budget", () => this.inbound.budgetBytes);
+    m.gauge("inbound_paused_connections", "Connections whose reads are paused by the inbound budget", () => this.inbound.parked);
     m.gauge("connections_open", "Open WebSocket connections", () => this.conns.size);
     m.gauge("connections_authenticated", "Authenticated WebSocket connections", () => this.conns.size - this.unauthConns.size);
     m.gauge("envelopes_stored_now", "Envelopes stored (refreshed at most once a minute)", () => this.counts().envelopes);
@@ -766,6 +791,14 @@ export class Relay {
       },
       links: { open: this.links.size, reservedBytes: this.links.reservedBytes },
       storedBytes: this.storedBytes,
+      inbound: {
+        heldBytes: this.inbound.held,
+        budgetBytes: this.inbound.budgetBytes,
+        parked: this.inbound.parked,
+        draining: this.inbound.draining,
+        pauses: this.inbound.pauses,
+        desyncs: this.inbound.desyncs,
+      },
     };
     if (opts.store) out.store = this.store.counts();
     return out;
@@ -955,7 +988,7 @@ export class Relay {
           }
           this.evict(victim);
         }
-        this.onConnection(ws, ip);
+        this.onConnection(ws, ip, socket);
       });
     } catch (e) {
       this.log.error("upgrade failed", { error: (e as Error).message });
@@ -1021,7 +1054,7 @@ export class Relay {
     else this.unauthPerIp.set(conn.ip, n);
   }
 
-  private onConnection(ws: WebSocket, ip: string): void {
+  private onConnection(ws: WebSocket, ip: string, socket: Duplex): void {
     const conn: Conn = {
       id: this.nextConnId++,
       ws,
@@ -1033,6 +1066,11 @@ export class Relay {
       kicked: false,
       alive: true,
       lastActive: this.now(),
+      inbound: new InboundConn(
+        ip,
+        () => ws.pause(),
+        () => ws.resume(),
+      ),
     };
     this.conns.add(conn);
     this.unauthConns.add(conn);
@@ -1045,8 +1083,23 @@ export class Relay {
     this.metrics.inc("connections");
     if (this.log.debugEnabled) this.log.debug("connection open", { conn: conn.id, ip: redact(ip) });
 
-    ws.on("pong", () => (conn.alive = true));
-    ws.on("message", (data, isBinary) => this.onFrame(conn, data, isBinary));
+    // #138: every byte read counts against the inbound budget until the frame it
+    // belongs to has been handled. ws's own listener ran first, so pausing here
+    // stops the next read, not this one. ws emits the upgrade's leftover bytes
+    // as an ordinary chunk after this callback returns, so the meter sees them.
+    socket.on("data", (chunk: Buffer) => this.inbound.read(conn.inbound, chunk));
+    ws.on("ping", () => this.inbound.release(conn.inbound, "ping"));
+    ws.on("pong", () => {
+      conn.alive = true;
+      this.inbound.release(conn.inbound, "pong");
+    });
+    ws.on("message", (data, isBinary) => {
+      try {
+        this.onFrame(conn, data, isBinary);
+      } finally {
+        this.inbound.release(conn.inbound, "message");
+      }
+    });
     ws.on("error", (e) => {
       // ws closes with 1009 by itself when a frame exceeds maxPayload.
       if (this.log.debugEnabled) this.log.debug("connection error", { conn: conn.id, error: e.message });
@@ -1066,6 +1119,7 @@ export class Relay {
     if (!this.conns.delete(conn)) return;
     if (conn.pumpTimer) clearTimeout(conn.pumpTimer);
     if (conn.unauthTimer) clearTimeout(conn.unauthTimer);
+    this.inbound.close(conn.inbound);
     const n = (this.perIp.get(conn.ip) ?? 1) - 1;
     if (n <= 0) this.perIp.delete(conn.ip);
     else this.perIp.set(conn.ip, n);
@@ -1116,7 +1170,8 @@ export class Relay {
     let msg: Record<string, unknown>;
     try {
       if (isBinary) throw new Error("binary");
-      const text = Array.isArray(data) ? Buffer.concat(data).toString("utf8") : Buffer.from(data as ArrayBuffer).toString("utf8");
+      // A Buffer is decoded in place: Buffer.from(buffer) would copy every frame once more.
+      const text = Buffer.isBuffer(data) ? data.toString("utf8") : Array.isArray(data) ? Buffer.concat(data).toString("utf8") : Buffer.from(data).toString("utf8");
       const v: unknown = JSON.parse(text);
       if (typeof v !== "object" || v === null || Array.isArray(v) || typeof (v as { t?: unknown }).t !== "string") {
         throw new Error("shape");

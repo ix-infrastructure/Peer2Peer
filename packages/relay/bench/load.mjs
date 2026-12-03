@@ -26,6 +26,7 @@
 //                       [--conns 5000] [--rows 1000000] [--json out.json] [--cpu-prof DIR]
 //                       [--sizes 1024,65536] [--rates 1000,2000] [--pairs 200]   (throughput only)
 //                       [--attacks first-contact,auth]                         (abuse only: name filter)
+//                       [--inbound-budget BYTES]   LIMIT_INBOUND_BUFFER_BYTES for every relay (default: the relay's own)
 //
 // --quick shrinks every scenario for a smoke run (about two minutes).
 // --cpu-prof DIR runs the relay with --cpu-prof, one .cpuprofile per relay process.
@@ -80,6 +81,7 @@ const { values: args } = parseArgs({
     rates: { type: "string" },
     pairs: { type: "string" },
     attacks: { type: "string" },
+    "inbound-budget": { type: "string" },
   },
 });
 const QUICK = args.quick;
@@ -149,6 +151,7 @@ const sumErrors = (list) => {
 
 /** Runs `fn(relay)` against a fresh relay; the relay and its temp dir are always removed. */
 async function withRelay(opts, fn) {
+  if (args["inbound-budget"]) opts = { ...opts, limits: { ...opts.limits, inboundBufferBytes: Number(args["inbound-budget"]) } };
   const relay = await RelayProc.start(opts);
   try {
     return await fn(relay);
