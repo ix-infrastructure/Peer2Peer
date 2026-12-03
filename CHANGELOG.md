@@ -2,7 +2,14 @@
 
 All five npm packages (`@peer2peer/core`, `relay`, `codex-bridge`, `cli` and `ext-ix`) and the Claude Code mod are released together and always carry the same version. [docs/releasing.md](docs/releasing.md) describes how a release is made.
 
-## Unreleased
+## 0.1.6
+
+A relay hardening release. A relay now holds a bounded amount of unread client data, so a flood of large frames can no longer push it past its memory limit, and the relay installers cap the kernel's receive buffers the same way. Also in it: `p2p doctor` links failing checks to the docs, and `/list-agents` in the Claude Code mod shows peers. Nothing changes on the wire, and 0.1.6 interoperates in both directions with 0.1.5 and 0.1.4, which the cross-version matrix checks.
+
+### Upgrade
+
+- **Relay operators: upgrade first.** The inbound budget matters on any relay strangers can reach. With the install scripts (once they're pinned to 0.1.6), rerun them with `--replace` (`-Replace`) and your usual `--env` settings, so Docker installs also get the buffer cap. With your own container, add `--sysctl net.ipv4.tcp_rmem="4096 16384 32768"` (Linux 4.15 or later), as `deploy/relay/compose.yaml` does. A relay sized for 5,000 connections in 512 MB should come down to about 1,500 ([relay-capacity.md](docs/relay-capacity.md#6-inbound-buffer-budget)).
+- **Clients:** install with the one-line installers once they're pinned to 0.1.6, or `npm i -g @peer2peer/cli@0.1.6 @peer2peer/ext-ix@0.1.6`. The Claude Code mod ships matching copies of both. Each package depends on exactly `0.1.6` of the others.
 
 ### Security
 
