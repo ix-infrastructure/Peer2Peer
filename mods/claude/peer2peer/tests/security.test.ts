@@ -44,7 +44,7 @@ import {
   routesToP2PFirst,
   stripPaths,
 } from '../hooks/lib'
-import { ANA_ID, BEN, BEN_ID, CIRCLE, growth } from './world'
+import { ANA_ID, BEN, BEN_ID, CIRCLE, GROWTH_LIMIT, growth } from './world'
 // Shared with the Codex bridge's tests (packages/codex-bridge lib.test.ts): both guards answer each the same.
 import { SEND_VECTORS as sendVectors } from './send-from-session.vectors'
 import { INDIRECT_VECTORS as indirectVectors } from './indirect-run.vectors'
@@ -748,7 +748,7 @@ describe('pre-release review: the home folder as a last word, globs at its name,
       uncheckableShell(big('/x/y ', n))
     }
     const o = growth(over, 25_000)
-    expect(o.ratio).toBeLessThan(9)
+    expect(o.ratio).toBeLessThan(GROWTH_LIMIT)
     // And not linear but slow: one round at 100 KB well under 10 s, even on a slow runner.
     expect(o.totalMs).toBeLessThan(10_000)
     // Under the 16 KiB cap, the worst cases are linear too (4,000 to 16,000 characters).
@@ -759,7 +759,7 @@ describe('pre-release review: the home folder as a last word, globs at its name,
       uncheckableShell('=x'.repeat(n / 2))
     }
     const u = growth(under, 4000)
-    expect(u.ratio).toBeLessThan(9)
+    expect(u.ratio).toBeLessThan(GROWTH_LIMIT)
     expect(u.totalMs).toBeLessThan(10_000)
   })
 })

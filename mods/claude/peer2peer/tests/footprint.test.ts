@@ -10,7 +10,7 @@ import { describe, expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 import { mutatingP2PVerb, touchesP2PSettings, uncheckableShell } from '../hooks/lib'
-import { flag, growth, ran, settle, sidOf, start, world, type World } from './world'
+import { GROWTH_LIMIT, flag, growth, ran, settle, sidOf, start, world, type World } from './world'
 
 const MARK = 'FOOTPRINT-BODY-MARKER'
 const LOADED = { body: { extensions: [{ ns: 'ix', name: '@peer2peer/ext-ix', version: '0.1.0', commands: ['footprint'] }], enabled: ['ix'] } }
@@ -267,7 +267,7 @@ describe('peer2peer: the Ix footprint', () => {
       uncheckableShell(`p2p ls; ${'a=1 '.repeat(n / 4)}`)
       uncheckableShell(`p2p ls; ${'$('.repeat(n / 2)}`)
     }, 2000)
-    expect(g.ratio).toBeLessThan(9)
+    expect(g.ratio).toBeLessThan(GROWTH_LIMIT)
     expect(g.totalMs).toBeLessThan(10_000)
     const w = world(on)
     await loaded($, w)
