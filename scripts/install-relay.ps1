@@ -390,7 +390,17 @@ function New-LockedDirectory([string]$Path) {
         $env:DOCKER_BUILDKIT = '1'
         Invoke-Step 'docker' @('build', '-f', $dockerfile, '-t', $image, $src)
         if ($Replace) { Invoke-Step 'docker' @('rm', '-f', $name) }
-        Invoke-Step 'docker' (@('run', '-d', '--name', $name, '--restart', 'unless-stopped',
+        # Kernel TCP receive buffers count toward the container's memory cap; cap them per
+        # container (#156; "Inbound buffer budget" in docs/run-a-relay.md). Needs a Linux 4.15+ kernel,
+        # which Docker Desktop's WSL2 and Hyper-V VMs have; older kernels refuse the setting.
+        $sysctl = @()
+        $kver = "$dockerKernel".Trim()
+        if ($kver -match '\A(\d+)\.(\d+)' -and ([int]$Matches[1] -gt 4 -or ([int]$Matches[1] -eq 4 -and [int]$Matches[2] -ge 15))) {
+            $sysctl = @('--sysctl', 'net.ipv4.tcp_rmem=4096 16384 32768')
+        } else {
+            Write-Warning "Docker's kernel is older than 4.15 (or unknown), so the container's TCP receive buffers can't be capped; a flood of large frames can push the relay past its memory cap. Keep it members-only or behind a tailnet."
+        }
+        Invoke-Step 'docker' (@('run', '-d', '--name', $name, '--restart', 'unless-stopped') + $sysctl + @(
             '-p', "${bindHost}:${Port}:8080", '--mount', $mount,
             '-e', "RELAY_URL=$Url", '-e', "RELAY_PRESET=$Preset", '-e', "NODE_OPTIONS=$nodeOptions", '-e', 'TRUST_PROXY=1',
             '--memory', "${memLimit}m", '--memory-swap', "${memLimit}m", '--pids-limit', '128',
@@ -421,6 +431,7 @@ function New-LockedDirectory([string]$Path) {
         }
         if ((Get-DirState $DataDir -AdminOnly) -eq 'foreign') { throw "-DataDir $DataDir already holds files that aren't the relay's, or belongs to another user; use a new or empty folder." }
         Write-Say "plan: Node $nodeText, Scheduled Task as local account p2p-relay, preset $Preset, heap $heap MiB, install in $installDir, database in $DataDir"
+        Write-Say "note: without a container, the kernel's TCP receive buffers can't be capped for the relay alone. For a relay strangers can reach, prefer Docker; see 'Inbound buffer budget' in docs/run-a-relay.md."
         if (-not $DryRun -and (Test-Path "$installDir\app") -and -not $Replace) { throw "$installDir exists; rerun with -Replace to upgrade it." }
         $src = Get-RelaySource
 

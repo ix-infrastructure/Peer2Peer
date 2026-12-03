@@ -229,7 +229,7 @@ Use your tailnet's access controls to decide which devices may reach it.
 
 For teammates who can't join the tailnet. A tunnel connects out from the machine to Cloudflare, so you need a domain on Cloudflare but no open port and no public IP.
 
-**A tunnel makes the relay reachable from the internet.** Without a gate, anyone who learns the hostname can connect, register devices and store envelopes within the limits above. Run a tunnel only with the relay in [members-only mode](#members-only-mode); until that is available, use Option A.
+**A tunnel makes the relay reachable from the internet.** Without a gate, anyone who learns the hostname can connect, register devices and store envelopes within the limits above. Run a tunnel only with the relay in [members-only mode](#members-only-mode).
 
 1. [Install `cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) (there are amd64 and arm64 packages, and a Windows installer).
 2. [Create a tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/get-started/) with a public hostname, for example `relay.example.org`, whose service is `http://localhost:8080`, and run it as a system service. WebSockets pass through by default.
@@ -249,7 +249,7 @@ With members-only mode, the relay admits only your group and refuses everyone el
 | `RELAY_ALLOW_FILE` | A file with one userId per line (`#` comments). The relay rereads it when it changes, and removals take effect at once. |
 | `RELAY_ALLOW_CIRCLE` | `c_…`: admit the members of that circle. The relay follows the circle's signed history, so adding or removing someone in the circle updates the relay too. **It must not be an open circle**: anyone can join an open circle, so it would admit anyone (the relay refuses one). Use a closed circle whose owner approves members. |
 
-New teammates join with an invite code from a member, which admits them until the list or circle includes them. Pass them to the installer with `--env RELAY_ALLOW_CIRCLE=c_…` (`-RelayEnv @{ RELAY_ALLOW_CIRCLE = 'c_…' }` in PowerShell), and again whenever you rerun it with `--replace`, which replaces the settings. With Docker, put an allow file in the data folder and point `RELAY_ALLOW_FILE` at `/data/<name>`. [run-a-relay.md](run-a-relay.md) has the details once the mode is merged.
+New teammates join with an invite code from a member, which admits them until the list or circle includes them. Pass them to the installer with `--env RELAY_ALLOW_CIRCLE=c_…` (`-RelayEnv @{ RELAY_ALLOW_CIRCLE = 'c_…' }` in PowerShell), and again whenever you rerun it with `--replace`, which replaces the settings. With Docker, put an allow file in the data folder and point `RELAY_ALLOW_FILE` at `/data/<name>`. [run-a-relay.md](run-a-relay.md#members-only-relays) has the details.
 
 It's worth turning on with Option A too: the tailnet decides who can reach the relay, and members-only mode decides who can use it.
 

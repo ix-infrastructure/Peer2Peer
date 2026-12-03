@@ -39,7 +39,7 @@
 # against RELAY_SOURCE_SHA256 before using it.
 #
 # Detection can be overridden for testing (an empty value means "not found"):
-#   P2P_DETECT_OS, P2P_DETECT_ARCH, P2P_DETECT_MEM_MB, P2P_DETECT_KERNEL,
+#   P2P_DETECT_OS, P2P_DETECT_ARCH, P2P_DETECT_MEM_MB, P2P_DETECT_KERNEL, P2P_DETECT_DOCKER_KERNEL,
 #   P2P_DETECT_GLIBC, P2P_DETECT_DOCKER, P2P_DETECT_BUILDX, P2P_DETECT_NODE,
 #   P2P_DETECT_SYSTEMD (yes/no), P2P_DETECT_UID, P2P_DETECT_DATA_DEVICE, P2P_NODE_BIN,
 #   P2P_SOURCE_DIR (a checkout to build from).
@@ -313,6 +313,24 @@ find_source() {
 
 # ---- health ------------------------------------------------------------------
 
+# Kernel TCP receive buffers count toward the container's memory cap. With the
+# kernel's defaults (autotuned up to 6 MiB per connection) a flood of near-limit
+# frames fills a small container whatever the relay does (#156; compose.yaml and
+# docs/relay-capacity.md section 6). The relay only talks to a proxy or tunnel on
+# this host, so small buffers cost no throughput. Per-container from Linux 4.15:
+# on an older kernel Docker refuses the setting, so it is left out there.
+TCP_RMEM='4096 16384 32768'
+kernel_has_netns_rmem() {
+  # On Linux, Docker shares the host's kernel. Elsewhere (Docker Desktop) ask Docker.
+  if [ "$OS" = Linux ]; then k=$KERNEL
+  else k=${P2P_DETECT_DOCKER_KERNEL-$(docker info --format '{{.KernelVersion}}' 2>/dev/null || :)}
+  fi
+  maj=${k%%.*}; rest=${k#*.}; min=${rest%%[!0-9]*}
+  case $maj in ''|*[!0-9]*) return 1 ;; esac
+  case $min in ''|*[!0-9]*) return 1 ;; esac
+  [ "$maj" -gt 4 ] || { [ "$maj" -eq 4 ] && [ "$min" -ge 15 ]; }
+}
+
 health_check() {
   [ "$DRY_RUN" = 1 ] && { say "+ wait for http://127.0.0.1:$PORT/healthz"; return 0; }
   i=0
@@ -366,6 +384,11 @@ install_docker() {
 '
   for kv in $EXTRA_ENV; do set -- "$@" -e "$kv"; done
   IFS=$old_ifs
+  if kernel_has_netns_rmem; then
+    set -- --sysctl "net.ipv4.tcp_rmem=$TCP_RMEM" "$@"
+  else
+    warn "this kernel is older than 4.15 (or unknown), so the container's TCP receive buffers can't be capped; a flood of large frames can push the relay past its memory cap. Keep it members-only or behind a tailnet."
+  fi
   run docker run -d --name "$NAME" --restart unless-stopped \
     -p "127.0.0.1:$PORT:8080" \
     --mount "$mount" \
@@ -436,6 +459,11 @@ build_tree() {
   done
 }
 
+# The Node paths have no per-relay setting for kernel TCP receive buffers (#156).
+node_buffers_note() {
+  say "note: without a container, the kernel's TCP receive buffers can't be capped for the relay alone. For a relay strangers can reach, prefer Docker on Linux; see 'Inbound buffer budget' in docs/run-a-relay.md."
+}
+
 install_node_macos() {
   NODE_BIN=${P2P_NODE_BIN:-$(command -v node || echo /usr/local/bin/node)}
   check_path "node's path" "$NODE_BIN"
@@ -443,6 +471,7 @@ install_node_macos() {
   home=$HOME
   only_chars "$home" "$PATH_CHARS" || home="/Users/<you>"
   say "plan: Node $NODE_V on macOS, preset $PRESET. This script doesn't install launchd jobs; to run the relay at boot:"
+  node_buffers_note
   cat <<EOF
 
   1. Build it (from a checkout):
@@ -490,6 +519,7 @@ install_node_linux() {
     take_dir "$DATA_DIR" "$relay_uid"
   fi
   say "plan: Node $NODE_V with systemd, preset $PRESET, MemoryMax ${MEM_LIMIT}M, heap ${HEAP} MiB, database in $DB_DIR"
+  node_buffers_note
   warn_if_flash "${P2P_DETECT_DATA_DEVICE-$(device_of "$DB_DIR")}"
   find_source
   if [ "$DRY_RUN" = 0 ] && [ -e "$INSTALL_DIR" ] && [ "$REPLACE" = 0 ]; then

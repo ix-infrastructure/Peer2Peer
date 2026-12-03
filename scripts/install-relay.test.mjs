@@ -105,6 +105,28 @@ test("a 2 GB board with Docker gets the small preset, a 768m cap and the hardeni
   assert.match(r.err, /\/dev\/mmcblk0p1, an SD card or eMMC/);
   assert.match(r.out, /Give teammates this relay URL: wss:\/\/relay\.example\.org\/v3/);
   assert.doesNotMatch(r.all, /sudo/);
+  // Kernel 4.9 can't take a per-container tcp_rmem: Docker would refuse to start it (#156).
+  assert.ok(!run.includes("--sysctl"), run);
+  assert.match(r.err, /older than 4\.15 .*TCP receive buffers can't be capped/);
+});
+
+test("#156: on Linux 4.15 or later the container's kernel TCP receive buffers are capped", () => {
+  for (const kernel of ["4.15.0-213-generic", "6.1.0-rpi7-rpi-v8", "5.10.120-tegra"]) {
+    const r = sh(["--dry-run", ...URL], { ...JETSON, P2P_DETECT_KERNEL: kernel, P2P_DETECT_DATA_DEVICE: "/dev/sda1" });
+    assert.equal(r.code, 0, r.all);
+    const run = r.out.split("\n").find((l) => l.startsWith("+ docker run"));
+    assert.ok(run?.includes("--sysctl 'net.ipv4.tcp_rmem=4096 16384 32768'"), `${kernel}: ${run}`);
+    assert.doesNotMatch(r.err, /TCP receive buffers/);
+  }
+  const node = sh(["--dry-run", ...URL], NODE_LINUX);
+  assert.equal(node.code, 0, node.all);
+  assert.match(node.out, /note: without a container, the kernel's TCP receive buffers can't be capped/);
+  for (const kernel of ["4.14.336", "3.10.0-1160.el7.x86_64", "unknown"]) {
+    const r = sh(["--dry-run", ...URL], { ...JETSON, P2P_DETECT_KERNEL: kernel, P2P_DETECT_DATA_DEVICE: "/dev/sda1" });
+    const run = r.out.split("\n").find((l) => l.startsWith("+ docker run"));
+    assert.ok(run && !run.includes("--sysctl"), `${kernel}: ${run}`);
+    assert.match(r.err, /TCP receive buffers can't be capped/, kernel);
+  }
 });
 
 test("sizing follows RAM, and --preset and --port override it", () => {
@@ -448,7 +470,7 @@ test("install-relay.ps1 -DryRun: Docker on WSL2 gets the small preset and the ha
   assert.match(r.out, /docker=27\.5\.1 \(Linux containers on WSL2\)/);
   assert.match(r.out, /plan: Docker 27\.5\.1 \(Linux containers on WSL2\), preset small, memory cap 768m, heap 384 MiB/);
   const run = r.out.split("\n").find((l) => l.startsWith("+ docker run"));
-  for (const flag of ["--restart unless-stopped", "-p 127.0.0.1:8080:8080", "--memory 768m", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges", "type=volume,source=p2p-relay-data"]) {
+  for (const flag of ["--restart unless-stopped", "-p 127.0.0.1:8080:8080", "--memory 768m", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges", "type=volume,source=p2p-relay-data", "--sysctl 'net.ipv4.tcp_rmem=4096 16384 32768'"]) {
     assert.ok(run?.includes(flag), `missing ${flag} in: ${run}`);
   }
   assert.doesNotMatch(r.out, /Administrator rights/);
