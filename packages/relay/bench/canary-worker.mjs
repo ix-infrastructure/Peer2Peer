@@ -7,7 +7,8 @@
 // arrive, plus a brand-new device connecting and authenticating every 2 s from
 // a fresh address. A connection the relay drops is reconnected and counted.
 //
-// Commands (parentPort {cmd, id}): start {pairs, everyMs, space}, reset, snapshot, stop.
+// Commands (parentPort {cmd, id}): start {pairs, everyMs, space, size}, reset, snapshot, stop.
+// `size` is the envelope size (1 KiB by default; container-flood.mjs also runs a large one).
 
 import { parentPort, workerData } from "node:worker_threads";
 import { authed, friendCap, ipFor, makeDevice, now, ridOf, sealSized, sleep, summary } from "./lib.mjs";
@@ -52,11 +53,11 @@ async function open(p, who) {
   }
 }
 
-async function start({ pairs = 10, everyMs = 1000, space = 250 }) {
+async function start({ pairs = 10, everyMs = 1000, space = 250, size = 1024 }) {
   for (let i = 0; i < pairs; i++) {
     const s = makeDevice("canary-sender");
     const r = makeDevice("canary-receiver");
-    const env = sealSized(s, r, 1024);
+    const env = sealSized(s, r, size);
     const frame = JSON.stringify({ t: "send", id: "c", to: r.userId, tdid: r.did, env, cap: friendCap(r, s.userId) });
     list.push({ s, r, frame, sIp: ipFor(space, 2 * i), rIp: ipFor(space, 2 * i + 1), times: [] });
   }

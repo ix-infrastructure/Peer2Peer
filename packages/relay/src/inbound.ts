@@ -12,22 +12,33 @@
 // The budget counts those bytes exactly, per connection and in total, and
 // back-pressures by pausing socket reads, never by refusing a frame, so
 // nothing changes on the wire:
-// - A connection holding at most `reserveBytes` is never paused. Honest
-//   small sends (a message, an ack) therefore keep flowing whatever the
-//   total is, and no number of flooders can starve them.
-// - Over the budget, a connection that holds more than its reserve after a
-//   read is paused (parked) and joins a FIFO queue.
-// - Parked connections are resumed `slots` at a time (more when the total
-//   is under the budget), each to finish the frame it is in.
-//   A resumed connection is parked again, at the back of the queue, after
-//   its next frame if the relay is still over budget, or after `slotMs` if
-//   it sent nothing that completes a frame. Every connection therefore
-//   makes progress, a flooder gets no more than its turn, and the bytes in
-//   flight stay at about the budget, plus what each paused connection had
-//   already read (about two socket reads).
-// - The queue is round-robin across source address buckets (FIFO within
-//   one), so a thousand connections from a few addresses get no more turns
-//   than one connection from somewhere else.
+// - Under the budget, nothing is paused.
+// - Over the budget, a connection that holds more than `reserveBytes` after
+//   a read is paused (parked). One holding less (a message, an ack) keeps
+//   flowing, so honest small sends get through a flood of large frames.
+// - Over the ceiling (twice the budget), that exemption ends: every
+//   connection partway through a message is paused, so many connections each
+//   holding just under the reserve can't add up without bound either.
+// - Parked connections get turns: resumed to finish the frame they are in,
+//   `slots` at a time plus as many as the room under the ceiling allows.
+//   Turns go round-robin across source address buckets, so a thousand
+//   connections from a few addresses get no more turns than one connection
+//   from somewhere else. Buckets whose turns haven't stalled since their last
+//   finished message go first, so an attacker's many addresses each cost
+//   honest senders at most one turn, not one per round.
+// - A turn that reads nothing new between two polls of the event loop
+//   (whatever the kernel held has been read by then), or that doesn't finish
+//   its frame within `slotMs`, is a stall. It ends at once, so a staller costs everyone else
+//   next to nothing, and its bucket sits out a cooldown that doubles with
+//   each stall in a row before it gets another turn. A connection whose
+//   turns stall `maxStalls` times in a row is closed, and so is one whose
+//   turns grew a partial frame without finishing it while the total is past
+//   the ceiling (twice in a row, or once over `slotMs`): what a turn read
+//   stays held, so it would otherwise grow a little on every turn. A
+//   finished message clears both counts.
+// - What a paused connection has already read stays held: up to its reserve
+//   or one socket read past it. That per-connection floor is why the
+//   connection limits must fit the memory too (docs/relay-capacity.md §6).
 //
 // Counting is exact: FrameMeter follows the frame headers in the byte stream
 // (RFC 6455 §5.2), so the relay knows how many bytes each message, ping and
@@ -58,6 +69,8 @@ export class FrameMeter {
   /** Completed frames not yet released: wire bytes × 16 + opcode. */
   private done: number[] = [];
   private head = 0;
+  /** A close frame has arrived: nothing after it is a frame the relay will handle. */
+  sawClose = false;
 
   /** Completed frames waiting to be released. */
   get pending(): number {
@@ -94,6 +107,7 @@ export class FrameMeter {
   private endFrame(): void {
     const opcode = this.hdr[0]! & 0x0f;
     if (opcode & 0x08) {
+      if (opcode === 0x08) this.sawClose = true;
       this.done.push(this.frameBytes * 16 + opcode);
     } else {
       this.msgBytes += this.frameBytes;
@@ -128,46 +142,65 @@ export class FrameMeter {
   }
 }
 
-/** One connection's share of the budget. `pause`/`resume` stop and restart its socket reads. */
+/** One connection's share of the budget. `pause`/`resume` stop and restart its socket reads; `kill` closes it. */
 export class InboundConn {
   readonly meter = new FrameMeter();
   /** Bytes read from the socket and not yet released. */
   held = 0;
-  /** Paused by the budget, waiting in the queue. */
+  /** Paused by the budget, waiting for a turn. */
   parked = false;
-  /** Resumed from the queue to finish a frame. */
+  /** Resumed for a turn, to finish a frame. */
   draining = false;
   /** Closed, or the meter lost track of this stream (never expected): its bytes are no longer counted. */
   untracked = false;
-  cancelSlot?: () => void;
+  /** Turns in a row that ended in a stall. */
+  stalls = 0;
+  /** Bytes read during the current turn. */
+  turnBytes = 0;
+  cancelTurn?: () => void;
 
   constructor(
-    /** The source address bucket: parked connections are resumed round-robin across buckets. */
+    /** The source address bucket: turns go round-robin across buckets. */
     readonly group: string,
     readonly pause: () => void,
     readonly resume: () => void,
+    readonly kill: () => void = () => {},
   ) {}
 }
 
 export interface InboundOptions {
   /** Bytes read from clients and not yet handled, in total, past which reads are paused. */
   budgetBytes: number;
-  /** A connection holding no more than this is never paused. */
+  /** Past this (default: twice the budget), every connection partway through a message is paused. */
+  ceilingBytes?: number;
+  /** A connection holding no more than this is not paused while the total is under the ceiling. */
   reserveBytes: number;
-  /** Parked connections resumed at once while over the budget. */
+  /** Turns given at once whatever the total (more while there is room under the ceiling). */
   slots: number;
-  /** What one resumed connection may add before its next frame completes: a frame plus a socket read. */
+  /** What one turn may add before its frame completes: a frame plus a socket read. */
   slotBytes: number;
-  /** A resumed connection that completes no frame for this long is parked again. */
+  /** A turn that doesn't complete a frame within this is a stall. */
   slotMs: number;
+  /** A bucket's cooldown after its first stall in a row, doubling with each further one, up to coolMaxMs. */
+  coolMs?: number;
+  coolMaxMs?: number;
+  /** A connection whose turns stall this many times in a row is closed. */
+  maxStalls?: number;
   /** Timer hook (tests); returns a cancel function. */
   schedule?: (fn: () => void, ms: number) => () => void;
+  /** Runs `fn` once the event loop has polled sockets after a resume (tests: by hand). Returns a cancel function. */
+  afterPoll?: (fn: () => void) => () => void;
 }
 
-/** A connection holding no more than this is never paused: small frames (a message, an ack) always flow. */
+/** A connection holding no more than this isn't paused under the ceiling: small frames (a message, an ack) keep flowing. */
 export const INBOUND_RESERVE_BYTES = 16 * 1024;
 export const INBOUND_SLOTS = 16;
-export const INBOUND_SLOT_MS = 2000;
+export const INBOUND_SLOT_MS = 1000;
+/** Buckets whose stalls are remembered after their last connection leaves (oldest forgotten first). */
+export const INBOUND_STALL_MEMORY = 10_000;
+export const INBOUND_COOL_MS = 250;
+export const INBOUND_COOL_MAX_MS = 8000;
+export const INBOUND_MAX_STALLS = 4;
 /** One socket read: Node reads TCP in chunks of up to 64 KiB. */
 export const SOCKET_READ_BYTES = 64 * 1024;
 
@@ -183,13 +216,12 @@ export function relayMemoryBytes(): number {
 
 /**
  * The default inbound budget: 1/32 of the relay's memory, between 4 and 32
- * MiB. A 512 MB container gets 16 MiB.
+ * MiB. A 512 MB container gets 16 MiB (and a ceiling of 32 MiB).
  * - Honest traffic needs little: bytes in flight are its rate times its
  *   latency, about 0.2 MB at 600 near-maximum envelopes a second.
  * - Each byte in flight costs about three once read, copied and decoded, and a
- *   paused connection still holds what it has read (about two socket reads,
- *   outside the budget). The rest of the memory holds connections, the heap
- *   and SQLite's cache.
+ *   paused connection still holds what it has read. The rest of the memory
+ *   holds connections, the heap and SQLite's cache.
  * - Everything in flight may be handled in one event-loop turn, so a smaller
  *   budget also bounds how long a flood can delay everyone else.
  */
@@ -203,23 +235,66 @@ const defaultSchedule = (fn: () => void, ms: number): (() => void) => {
   return () => clearTimeout(t);
 };
 
+/**
+ * Two check phases later: the poll phase between them has read whatever the
+ * kernel held for a socket resumed before the first.
+ */
+const defaultAfterPoll = (fn: () => void): (() => void) => {
+  let cancelled = false;
+  setImmediate(() => setImmediate(() => cancelled || fn()));
+  return () => (cancelled = true);
+};
+
+interface Bucket {
+  readonly name: string;
+  /** Parked connections, oldest first. */
+  readonly queue: Set<InboundConn>;
+  /** Stalls in a row by this bucket's turns. */
+  stalls: number;
+  cooling: boolean;
+}
+
 export class InboundBudget {
   /** Bytes read from every connection and not yet released. */
   held = 0;
-  /** Times a connection was paused, and times the meter lost track of a stream. */
+  /** Times a connection was paused, turns that stalled, connections closed for stalling, and meter desyncs. */
   pauses = 0;
+  stallCount = 0;
+  kills = 0;
   desyncs = 0;
-  /** Parked connections by source bucket; buckets in round-robin order, connections FIFO within each. */
-  private readonly queue = new Map<string, Set<InboundConn>>();
+  readonly ceilingBytes: number;
+  private readonly buckets = new Map<string, Bucket>();
+  /**
+   * Buckets with parked connections and no cooldown, in round-robin order:
+   * those whose turns haven't stalled since their last finished message
+   * first, then the rest. An honest sender finishes its messages, so however
+   * many addresses a staller has, each costs honest buckets at most one turn.
+   */
+  private readonly clean = new Map<string, Bucket>();
+  private readonly penalized = new Map<string, Bucket>();
+  /** Stalls in a row of buckets that have no connection queued, so leaving doesn't clear them. */
+  private readonly stallMemory = new Map<string, number>();
   private queued = 0;
   private readonly active = new Set<InboundConn>();
+  /** Connections holding bytes, for parking all of them at the ceiling. */
+  private readonly holders = new Set<InboundConn>();
+  private ceilingHit = false;
   private readonly schedule: (fn: () => void, ms: number) => () => void;
+  private readonly afterPoll: (fn: () => void) => () => void;
+  private readonly coolMs: number;
+  private readonly coolMaxMs: number;
+  private readonly maxStalls: number;
 
   constructor(
     readonly opts: InboundOptions,
     private readonly onDesync?: () => void,
   ) {
+    this.ceilingBytes = opts.ceilingBytes ?? 2 * opts.budgetBytes;
     this.schedule = opts.schedule ?? defaultSchedule;
+    this.afterPoll = opts.afterPoll ?? defaultAfterPoll;
+    this.coolMs = opts.coolMs ?? INBOUND_COOL_MS;
+    this.coolMaxMs = opts.coolMaxMs ?? INBOUND_COOL_MAX_MS;
+    this.maxStalls = opts.maxStalls ?? INBOUND_MAX_STALLS;
   }
 
   get budgetBytes(): number {
@@ -231,22 +306,52 @@ export class InboundBudget {
     return this.queued;
   }
 
-  /** Connections resumed from the queue to finish a frame. */
+  /** Connections on a turn. */
   get draining(): number {
     return this.active.size;
+  }
+
+  /** Buckets sitting out a cooldown. */
+  get cooling(): number {
+    let n = 0;
+    for (const b of this.buckets.values()) if (b.cooling) n++;
+    return n;
   }
 
   private get over(): boolean {
     return this.held > this.opts.budgetBytes;
   }
 
+  private get overCeiling(): boolean {
+    return this.held > this.ceilingBytes;
+  }
+
+  /** Whether `c`, not on a turn, must be paused with what it holds now. */
+  private mustPark(c: InboundConn): boolean {
+    return c.held > 0 && (this.overCeiling || (this.over && c.held > this.opts.reserveBytes));
+  }
+
   /** `chunk` was read from `c`'s socket. */
   read(c: InboundConn, chunk: Uint8Array): void {
     if (c.untracked) return;
     c.meter.feed(chunk);
+    // Bytes after a close frame are never handled: the connection is closing.
+    if (c.meter.sawClose) return this.close(c);
     c.held += chunk.length;
     this.held += chunk.length;
-    if (!c.parked && !c.draining && this.over && c.held > this.opts.reserveBytes) {
+    if (c.held > 0) this.holders.add(c);
+    if (c.draining) {
+      c.turnBytes += chunk.length;
+      return;
+    }
+    if (!this.ceilingHit && this.overCeiling) {
+      // Past the ceiling: everyone partway through a message waits, not only the larger ones.
+      this.ceilingHit = true;
+      for (const h of this.holders) if (!h.parked && !h.draining) this.park(h);
+      this.pump();
+      return;
+    }
+    if (!c.parked && this.mustPark(c)) {
       this.park(c);
       this.pump();
     }
@@ -271,10 +376,22 @@ export class InboundBudget {
     const freed = Math.min(n, c.held);
     c.held -= freed;
     this.held -= freed;
-    if (c.draining) {
-      this.endSlot(c);
-      if (this.over && c.held > this.opts.reserveBytes) this.park(c);
-    } else if (c.parked && c.held <= this.opts.reserveBytes) {
+    if (c.held === 0) this.holders.delete(c);
+    if (this.held <= this.opts.budgetBytes) this.ceilingHit = false;
+    if (c.draining && kind !== "message") {
+      // A ping or pong doesn't finish the message the turn is for (a staller
+      // could otherwise answer pings to reset its stalls).
+    } else if (c.draining) {
+      // A finished message: the turn did its job.
+      this.endTurn(c);
+      c.stalls = 0;
+      const b = this.buckets.get(c.group);
+      if (b && b.stalls > 0) {
+        b.stalls = 0;
+        this.enlist(b);
+      }
+      if (this.mustPark(c)) this.park(c);
+    } else if (c.parked && (c.held === 0 || (!this.overCeiling && c.held <= this.opts.reserveBytes))) {
       this.unqueue(c);
       c.resume();
     }
@@ -283,6 +400,7 @@ export class InboundBudget {
 
   /** `c` closed: everything it held is freed, and nothing it reads later counts. */
   close(c: InboundConn): void {
+    if (c.untracked) return;
     this.forget(c);
     c.untracked = true;
     this.pump();
@@ -291,15 +409,47 @@ export class InboundBudget {
   private forget(c: InboundConn): void {
     this.held -= c.held;
     c.held = 0;
-    if (c.draining) this.endSlot(c);
+    this.holders.delete(c);
+    if (this.held <= this.opts.budgetBytes) this.ceilingHit = false;
+    if (c.draining) this.endTurn(c);
     if (c.parked) this.unqueue(c);
+  }
+
+  private bucket(name: string): Bucket {
+    let b = this.buckets.get(name);
+    if (!b) {
+      b = { name, queue: new Set(), stalls: this.stallMemory.get(name) ?? 0, cooling: false };
+      this.stallMemory.delete(name);
+      this.buckets.set(name, b);
+    }
+    return b;
+  }
+
+  /** Puts `b` in the rotation it belongs to, if it has connections waiting and isn't cooling down. */
+  private enlist(b: Bucket): void {
+    this.clean.delete(b.name);
+    this.penalized.delete(b.name);
+    if (b.queue.size === 0 || b.cooling) return;
+    (b.stalls === 0 ? this.clean : this.penalized).set(b.name, b);
+  }
+
+  /** Drops a bucket with nothing queued once its cooldown is over (so the map holds only live buckets). */
+  private tidy(b: Bucket): void {
+    if (b.queue.size > 0 || b.cooling) return;
+    this.clean.delete(b.name);
+    this.penalized.delete(b.name);
+    this.buckets.delete(b.name);
+    if (b.stalls > 0) {
+      this.stallMemory.set(b.name, b.stalls);
+      if (this.stallMemory.size > INBOUND_STALL_MEMORY) this.stallMemory.delete(this.stallMemory.keys().next().value as string);
+    }
   }
 
   private park(c: InboundConn): void {
     c.parked = true;
-    let q = this.queue.get(c.group);
-    if (!q) this.queue.set(c.group, (q = new Set()));
-    q.add(c);
+    const b = this.bucket(c.group);
+    b.queue.add(c);
+    if (!b.cooling && !this.clean.has(b.name) && !this.penalized.has(b.name)) this.enlist(b);
     this.queued++;
     this.pauses++;
     c.pause();
@@ -307,48 +457,101 @@ export class InboundBudget {
 
   private unqueue(c: InboundConn): void {
     c.parked = false;
-    const q = this.queue.get(c.group);
-    if (q?.delete(c)) this.queued--;
-    if (q && q.size === 0) this.queue.delete(c.group);
+    const b = this.buckets.get(c.group);
+    if (b?.queue.delete(c)) this.queued--;
+    if (b) this.tidy(b);
   }
 
-  private endSlot(c: InboundConn): void {
+  private endTurn(c: InboundConn): void {
     c.draining = false;
     this.active.delete(c);
-    c.cancelSlot?.();
-    c.cancelSlot = undefined;
+    c.cancelTurn?.();
+    c.cancelTurn = undefined;
   }
 
   /**
-   * Resumes parked connections while there are slots: the oldest of the next
-   * source bucket in turn, so many connections from a few addresses get no
-   * more turns than one connection from another.
+   * Gives turns while there are slots: the oldest parked connection of the
+   * next bucket in the rotation (buckets without stalls first), skipping
+   * buckets that are cooling down.
    */
   private pump(): void {
-    while (this.queued > 0) {
-      const room = this.over ? 0 : Math.floor((this.opts.budgetBytes - this.held) / this.opts.slotBytes);
+    for (;;) {
+      const round = this.clean.size > 0 ? this.clean : this.penalized;
+      if (round.size === 0) return;
+      const room = Math.max(0, Math.floor((this.ceilingBytes - this.held) / this.opts.slotBytes));
       if (this.active.size >= this.opts.slots + room) return;
-      const [group, q] = this.queue.entries().next().value as [string, Set<InboundConn>];
-      const c = q.values().next().value as InboundConn;
+      const b = round.values().next().value as Bucket;
+      const c = b.queue.values().next().value as InboundConn;
       this.unqueue(c);
-      // The bucket goes to the back of the round.
-      if (q.size > 0) {
-        this.queue.delete(group);
-        this.queue.set(group, q);
+      // The bucket goes to the back of its round.
+      if (b.queue.size > 0) {
+        round.delete(b.name);
+        round.set(b.name, b);
       }
-      c.draining = true;
-      this.active.add(c);
-      c.cancelSlot = this.schedule(() => this.expire(c), this.opts.slotMs);
-      c.resume();
+      this.startTurn(c);
     }
   }
 
-  /** A resumed connection completed no frame in time: back of the queue if it still holds more than its reserve. */
-  private expire(c: InboundConn): void {
+  private startTurn(c: InboundConn): void {
+    c.draining = true;
+    c.turnBytes = 0;
+    this.active.add(c);
+    const cancelSlow = this.schedule(() => this.stall(c, "slow"), this.opts.slotMs);
+    // After each poll of the event loop: a turn that read nothing since the
+    // previous one has nothing more to read now, so it is a stall at once. A
+    // trickler (a little now and then) can't hold a turn for slotMs either.
+    let seen = 0;
+    let cancelIdle = () => {};
+    const check = () => {
+      if (!c.draining) return;
+      if (c.turnBytes === seen) return this.stall(c, "idle");
+      seen = c.turnBytes;
+      cancelIdle = this.afterPoll(check);
+    };
+    cancelIdle = this.afterPoll(check);
+    c.cancelTurn = () => {
+      cancelSlow();
+      cancelIdle();
+    };
+    c.resume();
+  }
+
+  /**
+   * `c`'s turn read nothing new by the last poll (`idle`), or didn't finish
+   * its frame within slotMs (`slow`).
+   */
+  private stall(c: InboundConn, kind: "idle" | "slow"): void {
     if (!c.draining) return;
-    c.cancelSlot = undefined;
-    this.endSlot(c);
-    if (this.over && c.held > this.opts.reserveBytes) this.park(c);
+    this.endTurn(c);
+    this.stallCount++;
+    c.stalls++;
+    const b = this.bucket(c.group);
+    b.stalls++;
+    // Past the ceiling, a turn that grew a partial frame without finishing it
+    // (twice in a row, or once over slotMs) closes the connection: what it read
+    // stays held, so otherwise every connection could grow its partial
+    // message a little on each turn.
+    const grew = c.turnBytes > 0 && this.overCeiling;
+    if (c.stalls >= this.maxStalls || (grew && (kind === "slow" || c.stalls >= 2))) {
+      // It keeps holding a partial frame and taking turns without finishing it.
+      this.kills++;
+      this.close(c);
+      c.kill();
+    } else if (this.mustPark(c)) this.park(c);
+    this.cool(b);
     this.pump();
+  }
+
+  private cool(b: Bucket): void {
+    if (b.cooling) return;
+    b.cooling = true;
+    this.enlist(b);
+    const ms = Math.min(this.coolMaxMs, this.coolMs * 2 ** Math.min(20, b.stalls - 1));
+    this.schedule(() => {
+      b.cooling = false;
+      this.enlist(b);
+      this.tidy(b);
+      this.pump();
+    }, ms);
   }
 }

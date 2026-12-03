@@ -59,6 +59,9 @@ services:
     # frames over ~1,300 connections fills the container in under a second,
     # whatever the relay does. The relay talks only to Caddy on this host, so
     # small buffers cost no throughput (docs/relay-capacity.md, section 6).
+    # Needs Linux 4.15 or later (where this is a per-network-namespace
+    # setting); on an older kernel Docker refuses it and the container won't
+    # start, so remove these two lines there.
     sysctls:
       net.ipv4.tcp_rmem: "4096 16384 32768"
     stop_grace_period: 30s

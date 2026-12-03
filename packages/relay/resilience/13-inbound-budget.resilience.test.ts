@@ -15,6 +15,7 @@ const KiB = 1024;
 const BUDGET = 1024 * KiB;
 const ATTACK_IPS = ["198.51.100.130", "198.51.100.131", "198.51.100.132", "198.51.100.133"];
 const PER_IP = 12;
+const STALL_BUCKETS = 300;
 /** Each attacker's frame: 90 KiB of payload, of which it sends the first 60 KiB, then waits. */
 const PAYLOAD = 90 * KiB;
 const FIRST = 60 * KiB;
@@ -22,6 +23,7 @@ const HEADER = 2 + 8 + 4;
 const limits = {
   inboundBufferBytes: BUDGET,
   maxUnauthPerIp: 64,
+  maxUnauthConnections: 1000,
   unauthTimeoutSec: 300,
   framesPerConnPerMinute: 10_000,
 };
@@ -130,5 +132,44 @@ describe("13. global inbound buffer budget", () => {
     expect(c.rejected, "canary sends refused").toEqual({});
     expect(c.lost, "canary messages lost").toBe(0);
     expect(c.accepted).toBeGreaterThan(0);
+  });
+
+  it("stallers on many addresses cost an honest large frame next to nothing, and are closed; the honest connection survives", async () => {
+    relay = await RelayProcess.start({ limits, env: { TRUST_PROXY: "1" } });
+    canary = await Canary.start(relay);
+    const hs = newDevice(relay);
+    const hr = newDevice(relay);
+    const hrc = await authedFrom(relay, hr, "203.0.113.50");
+    const hsc = await authedFrom(relay, hs, "203.0.113.51");
+    clients.push(hrc, hsc);
+    const cap = makeCap(hr, relay.nowSec()).jws;
+
+    // 300 IPv6 /64s, each with a connection holding 40 KiB of a frame it never finishes
+    // (12 MB, past the 2 MiB ceiling), each answering pings.
+    const stallers: TestClient[] = [];
+    for (let i = 0; i < STALL_BUCKETS; i++) stallers.push(await connectFrom(relay, `2001:db8:${(i + 1).toString(16)}::1`));
+    clients.push(...stallers);
+    for (const a of stallers) rawSocket(a).write(Buffer.concat([header(PAYLOAD), Buffer.alloc(40 * KiB, 0x78)]));
+    await until((s) => (s.inbound?.parked ?? 0) + (s.inbound?.cooling ?? 0) > STALL_BUCKETS / 2, "the stallers to be paused");
+
+    // An honest ~60 KB envelope gets through, on a connection that stays open.
+    const t0 = performance.now();
+    const reply = await hsc.request({ ...sendFrame(hs, hr, { cap, padTo: 45_000 }), id: "big" });
+    const waitedMs = performance.now() - t0;
+    expect(reply).toMatchObject({ t: "sent" });
+    await hrc.next((f) => f.t === "env", 30_000);
+    expect(hsc.ws.readyState).toBe(hsc.ws.OPEN);
+
+    // Stallers are closed after a few stalled turns until the total is back under the budget
+    // (below it, nobody is paused, and a partial frame is just a slow client).
+    const end = await until((s) => (s.inbound?.heldBytes ?? Infinity) <= BUDGET && (s.inbound?.kills ?? 0) > 0, "the stallers to be closed");
+    expect(end.inbound!.desyncs).toBe(0);
+    const c = await canary.stop();
+    report({ test: "13b stalling buckets", limits, stallBuckets: STALL_BUCKETS, honestLargeWaitMs: Math.round(waitedMs), inbound: end.inbound, canary: c });
+    // Bounded: a 2 s timeout per stalled turn would have been 300 / 16 × 2 s ≈ 38 s.
+    expect(waitedMs).toBeLessThan(10_000);
+    expect(hsc.ws.readyState).toBe(hsc.ws.OPEN);
+    expect(c.rejected).toEqual({});
+    expect(c.lost).toBe(0);
   });
 });

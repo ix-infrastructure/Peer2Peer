@@ -72,8 +72,9 @@ export interface RelayLimits {
   /**
    * Bytes read from clients and not yet handled, across all connections
    * (src/inbound.ts). Past it, socket reads of connections holding more than
-   * a small reserve are paused. 0: an eighth of the relay's memory (the
-   * container limit, or the machine's memory), between 16 and 128 MiB.
+   * a 16 KiB reserve are paused; past twice it, of every connection partway
+   * through a message. 0: 1/32 of the relay's memory (the container limit,
+   * or the machine's memory), between 4 and 32 MiB.
    */
   inboundBufferBytes: number;
   /** Envelope bytes sent per connection, and per source IP (/64 for IPv6), per minute. */

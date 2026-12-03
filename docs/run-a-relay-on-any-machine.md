@@ -157,7 +157,7 @@ curl -fsS http://127.0.0.1:8080/healthz && echo
 
 - `-p 127.0.0.1:8080:8080` publishes the relay on loopback only: the tunnel or proxy is the only way in, which is what makes `TRUST_PROXY=1` safe.
 - `--memory-swap` equal to `--memory` keeps it out of swap. If `docker info` warns that the kernel has no swap limit support, Docker ignores that flag; the memory limit still applies.
-- `--sysctl net.ipv4.tcp_rmem=...` keeps the kernel's receive buffers for the relay's connections small. They count toward the memory limit, and a flood of large frames can otherwise fill it ([run-a-relay.md](run-a-relay.md#choosing-limits), "Inbound buffer budget"). The relay only talks to the tunnel or proxy on the same machine, so this costs no throughput.
+- `--sysctl net.ipv4.tcp_rmem=...` keeps the kernel's receive buffers for the relay's connections small. They count toward the memory limit, and a flood of large frames can otherwise fill it ([run-a-relay.md](run-a-relay.md#choosing-limits), "Inbound buffer budget"). The relay only talks to the tunnel or proxy on the same machine, so this costs no throughput. It needs Linux 4.15 or later; on an older kernel the container won't start with it, so leave it out.
 - Without Docker, the same settings work as environment variables for `node packages/relay/dist/bin.js` ([Run it](run-a-relay.md#run-it)).
 
 ## The `small` preset

@@ -1,7 +1,8 @@
 #!/bin/sh
 # Copyright 2026 Ix Infrastructure Inc.
 #
-# Replays the near-limit frame flood of load.mjs against a relay inside a
+# Replays an inbound-buffer attack (container-flood.mjs: load.mjs's near-limit
+# frame flood by default) against a relay inside a
 # container with deploy/relay/compose.yaml's limits (512 MB memory, no swap,
 # 1 CPU) on Linux, where kernel socket buffers count toward the limit and an
 # overrun is an OOM kill rather than a number. docs/relay-capacity.md has the
@@ -11,6 +12,7 @@
 #   cd packages/relay && npm ci && npm run build
 #   sh bench/container-flood.sh                       # compose.yaml's TCP receive buffers
 #   SYSCTL= sh bench/container-flood.sh               # the kernel's default buffers
+#   ATTACK=fragments sh bench/container-flood.sh      # 4,000 connections each growing an unfinished message
 #   REPO=/path/to/another/checkout sh bench/container-flood.sh   # another build of the relay (e.g. main)
 #
 # The driver (container-flood.mjs) runs in a second container that shares the
@@ -22,6 +24,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "${REPO:-$here/../../..}" && pwd)
 IMAGE=${IMAGE:-node:22.23.2-bookworm-slim@sha256:48e4b67d85f87bd551df43704e24d252f56cc5f8e9718841aace50f19948f0f9}
 SYSCTL=${SYSCTL-net.ipv4.tcp_rmem=4096 16384 32768}
+ATTACK=${ATTACK:-near-limit}
 NAME=p2p-relay-flood-$$
 SAMPLES=$(mktemp)
 
@@ -52,7 +55,7 @@ SAMPLER=$!
 
 # The driver comes from this checkout (its relay package mounted whole, for node_modules), whichever relay REPO holds.
 docker run --rm --network "container:$NAME" -v "$here/../../..:/driver:ro" "$IMAGE" \
-  node /driver/packages/relay/bench/container-flood.mjs 8080 9464 20 || true
+  node /driver/packages/relay/bench/container-flood.mjs 8080 9464 20 "$ATTACK" || true
 
 kill "$SAMPLER" 2>/dev/null || true
 SAMPLER=

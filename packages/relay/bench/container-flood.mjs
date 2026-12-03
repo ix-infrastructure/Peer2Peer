@@ -1,12 +1,19 @@
 // Copyright 2026 Ix Infrastructure Inc.
 //
-// The driver for container-flood.sh: replays load.mjs's near-limit flood (20
-// addresses × 64 authenticated connections, each writing 95 KiB frames of
-// JSON the relay must refuse, for 20 s) against a relay that is already
-// running, while load.mjs's honest canary measures latency on its own thread.
-// It polls the relay's /debug/stats every 250 ms and prints one JSON line.
+// The driver for container-flood.sh. Against a relay that is already running,
+// it runs one attack for `seconds` while two honest canaries, each on its own
+// thread, measure delivery latency: load.mjs's (10 pairs, 1 KiB envelopes, one
+// a second each, plus a new device every 2 s) and a large one (2 pairs, 60 KB
+// envelopes, one every 2 s each). It polls the relay's /debug/stats every
+// 250 ms and prints one JSON line.
+//   near-limit  load.mjs's flood: 20 addresses × 64 authenticated connections,
+//               each writing 95 KiB frames of JSON the relay must refuse
+//   fragments   4,000 authenticated connections from 160 IPv6 /64s, each
+//               sending a 5 KiB fragment of a message every 200 ms (under the
+//               relay's 16 KiB reserve at first), 18 of them (90 KiB, under the
+//               frame limit), never finishing it; ws answers pings meanwhile
 //
-// Usage: node bench/container-flood.mjs <port> <metricsPort> [seconds]
+// Usage: node bench/container-flood.mjs <port> <metricsPort> [seconds] [near-limit|fragments]
 // Only 127.0.0.1: container-flood.sh runs it inside the relay container's
 // network namespace.
 
@@ -16,53 +23,97 @@ import { fileURLToPath } from "node:url";
 import { authed, ipFor, makeDevice, mb, sleep } from "./lib.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const [PORT, MPORT, SECS = "20"] = process.argv.slice(2);
+const [PORT, MPORT, SECS = "20", ATTACK = "near-limit"] = process.argv.slice(2);
 const port = Number(PORT);
 const stats = async () => (await fetch(`http://127.0.0.1:${Number(MPORT)}/debug/stats`)).json();
 
-const w = new Worker(join(here, "canary-worker.mjs"), { workerData: { port } });
-let nextId = 1;
-const pending = new Map();
-w.on("message", (m) => {
-  const p = pending.get(m.id);
-  pending.delete(m.id);
-  if (m.ok) p?.resolve(m);
-  else p?.reject(new Error(m.error));
-});
-const call = (cmd, a = {}) =>
-  new Promise((resolve, reject) => {
-    const id = nextId++;
-    pending.set(id, { resolve, reject });
-    w.postMessage({ ...a, cmd, id });
+function canary(start) {
+  const w = new Worker(join(here, "canary-worker.mjs"), { workerData: { port } });
+  let nextId = 1;
+  const pending = new Map();
+  w.on("message", (m) => {
+    const p = pending.get(m.id);
+    pending.delete(m.id);
+    if (m.ok) p?.resolve(m);
+    else p?.reject(new Error(m.error));
   });
-await call("start", { pairs: 10, everyMs: 1000, space: 250 });
+  const call = (cmd, a = {}) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      w.postMessage({ ...a, cmd, id });
+    });
+  return { ready: call("start", start), call, stop: async () => (await call("stop"), await w.terminate()) };
+}
+const small = canary({ pairs: 10, everyMs: 1000, space: 250 });
+const large = canary({ pairs: 2, everyMs: 2000, space: 251, size: 60_000 });
+await Promise.all([small.ready, large.ready]);
 
 const conns = [];
-await Promise.all(
-  Array.from({ length: 20 }, async (_, i) => {
-    for (let k = 0; k < 64; k++) conns.push(await authed(port, makeDevice("attacker"), { xff: ipFor(231, i), timeoutMs: 10_000 }));
-  }),
-);
-const before = await stats();
-await call("reset");
-
-const frame = JSON.stringify({ t: "send", id: "x", pad: "y".repeat(95 * 1024 - 64) });
 let stop = false;
 let frames = 0;
 const replies = {};
-const loops = conns.map(async (c) => {
-  c.onFrame = (f) => {
-    const k = f.t === "error" ? f.code : f.t;
-    replies[k] = (replies[k] ?? 0) + 1;
-  };
-  while (!stop && c.open) {
-    if (c.ws.bufferedAmount < 1 << 20) {
-      c.send(frame);
+const count = (f) => {
+  const k = f.t === "error" ? f.code : f.t;
+  replies[k] = (replies[k] ?? 0) + 1;
+};
+/** A masked client frame (all-zero mask: the payload goes as written). */
+const rawFrame = (opcode, fin, payload) => {
+  const ext = payload.length < 126 ? 0 : 2;
+  const h = Buffer.alloc(2 + ext + 4);
+  h[0] = (fin ? 0x80 : 0) | opcode;
+  h[1] = 0x80 | (ext ? 126 : payload.length);
+  if (ext) h.writeUInt16BE(payload.length, 2);
+  return Buffer.concat([h, payload]);
+};
+let loops = [];
+if (ATTACK === "fragments") {
+  // 160 /64s × 25 connections: inside the per-/64 connection, auth and new-device limits.
+  await Promise.all(
+    Array.from({ length: 160 }, async (_, i) => {
+      for (let k = 0; k < 25; k++) {
+        try {
+          conns.push(await authed(port, makeDevice("attacker"), { xff: `2001:db8:${(i + 1).toString(16)}::1`, timeoutMs: 30_000 }));
+        } catch {
+          count({ t: "auth-failed" });
+        }
+      }
+    }),
+  );
+} else {
+  await Promise.all(
+    Array.from({ length: 20 }, async (_, i) => {
+      for (let k = 0; k < 64; k++) conns.push(await authed(port, makeDevice("attacker"), { xff: ipFor(231, i), timeoutMs: 10_000 }));
+    }),
+  );
+}
+const before = await stats();
+await Promise.all([small.call("reset"), large.call("reset")]);
+
+if (ATTACK === "fragments") {
+  const piece = Buffer.alloc(5 * 1024, 0x78);
+  loops = conns.map(async (c, i) => {
+    c.onFrame = count;
+    await sleep((i % 100) * 10);
+    for (let k = 0; k < 18 && c.open && !stop; k++) {
+      c.ws._socket.write(rawFrame(k === 0 ? 1 : 0, false, piece));
       frames++;
+      await sleep(200);
     }
-    await sleep(10);
-  }
-});
+  });
+} else {
+  const frame = JSON.stringify({ t: "send", id: "x", pad: "y".repeat(95 * 1024 - 64) });
+  loops = conns.map(async (c) => {
+    c.onFrame = count;
+    while (!stop && c.open) {
+      if (c.ws.bufferedAmount < 1 << 20) {
+        c.send(frame);
+        frames++;
+      }
+      await sleep(10);
+    }
+  });
+}
 
 const peak = { rss: 0, arrayBuffers: 0, inboundHeld: 0, parked: 0 };
 let down = false;
@@ -82,12 +133,20 @@ while (Date.now() - t0 < Number(SECS) * 1000) {
 }
 stop = true;
 await Promise.all(loops);
-const c = await call("snapshot");
+const snap = async (cv) => {
+  const { id: _id, ok: _ok, ...c } = await cv.call("snapshot");
+  return { sent: c.sent, latencyMs: c.latencyMs, refused: c.refused, overdue: c.overdue5s, reconnects: c.reconnects, newcomerConnectMs: c.newcomerConnectMs, newcomerFailed: c.newcomerFailed };
+};
+const [cs, cl] = [await snap(small), await snap(large)];
+const after = await stats().catch(() => undefined);
+const open = conns.filter((x) => x.open).length;
 for (const x of conns) x.terminate();
-await call("stop");
-await w.terminate();
+await Promise.all([small.stop(), large.stop()]);
 console.log(
   JSON.stringify({
+    attack: ATTACK,
+    attackers: conns.length,
+    attackersOpenAtEnd: open,
     relayDown: down,
     rssBeforeMB: mb(before.rssBytes),
     inboundBudgetMB: before.inbound ? mb(before.inbound.budgetBytes) : null,
@@ -95,8 +154,10 @@ console.log(
     arrayBuffersMaxMB: mb(peak.arrayBuffers),
     inboundHeldMaxMB: mb(peak.inboundHeld),
     parkedMax: peak.parked,
+    inboundAtEnd: after?.inbound,
     attackerFrames: frames,
     replies,
-    canary: { sent: c.sent, latencyMs: c.latencyMs, refused: c.refused, overdue: c.overdue5s, reconnects: c.reconnects, newcomerConnectMs: c.newcomerConnectMs, newcomerFailed: c.newcomerFailed },
+    canary: cs,
+    largeCanary: cl,
   }),
 );

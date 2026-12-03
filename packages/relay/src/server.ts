@@ -632,7 +632,9 @@ export class Relay {
   private heartbeat(): void {
     if (this.members.enabled && this.members.expire()) this.enforceMembers();
     for (const c of this.conns) {
-      if (!c.alive) {
+      // A connection the inbound budget paused can't have read its pong. It is
+      // bounded there instead: one whose turns keep stalling is closed (src/inbound.ts).
+      if (!c.alive && !c.inbound.parked) {
         c.ws.terminate();
         continue;
       }
@@ -667,6 +669,8 @@ export class Relay {
     m.counter("circle_put", "Members-only circle-put frames by result");
     m.counter("inbound_pauses", "Times a connection's socket reads were paused by the inbound buffer budget");
     m.counter("inbound_meter_desync", "Connections whose frame accounting was lost (never expected)");
+    m.gauge("inbound_stalled_turns", "Turns given to a paused connection that stalled (since start)", () => this.inbound.stallCount);
+    m.gauge("inbound_stall_closes", "Connections closed because their turns kept stalling (since start)", () => this.inbound.kills);
     m.gauge("inbound_buffered_bytes", "Bytes read from clients and not yet handled", () => this.inbound.held);
     m.gauge("inbound_budget_bytes", "The inbound buffer budget", () => this.inbound.budgetBytes);
     m.gauge("inbound_paused_connections", "Connections whose reads are paused by the inbound budget", () => this.inbound.parked);
@@ -796,6 +800,10 @@ export class Relay {
         budgetBytes: this.inbound.budgetBytes,
         parked: this.inbound.parked,
         draining: this.inbound.draining,
+        ceilingBytes: this.inbound.ceilingBytes,
+        cooling: this.inbound.cooling,
+        stalls: this.inbound.stallCount,
+        kills: this.inbound.kills,
         pauses: this.inbound.pauses,
         desyncs: this.inbound.desyncs,
       },
@@ -1070,6 +1078,7 @@ export class Relay {
         ip,
         () => ws.pause(),
         () => ws.resume(),
+        () => ws.terminate(),
       ),
     };
     this.conns.add(conn);
