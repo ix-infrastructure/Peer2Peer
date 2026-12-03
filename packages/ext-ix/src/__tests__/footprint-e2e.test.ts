@@ -107,7 +107,12 @@ describe("x:ix.footprint end to end", () => {
   it("hashed by default: no path, symbol or region leaves in the clear", async () => {
     const r = await alice.ok(["ix", "footprint", "--session", "as1"], { cwd: root });
     expect(r).toMatchObject({ published: false, names: "hmac", namesWhy: "hashed by default", footprint: { names: "hmac", keyId: expect.stringMatching(/^k:[0-9a-f]{8}$/) } });
-    expect(JSON.stringify(r.footprint.actors) + JSON.stringify(r.footprint.merged)).not.toMatch(/token|handler|auth|api/);
+    // Search what's left once the h: tokens are taken out: a 22-character base64url hash can spell
+    // "api" or "auth" by chance (one did, "h:…9apit3Y"), and that isn't a name leaking.
+    const sent = JSON.stringify(r.footprint.actors) + JSON.stringify(r.footprint.merged);
+    const hashes = sent.match(/h:[A-Za-z0-9_-]{22}/g) ?? [];
+    expect(hashes.length).toBeGreaterThan(0);
+    expect(sent.replace(/h:[A-Za-z0-9_-]{22}/g, "h:_")).not.toMatch(/token|handler|auth|api|refresh|src/i);
     expect(r.fallback).toBe("Ix footprint: 1 symbol in 2 areas, high risk; enable ext-ix to compare");
   });
 
