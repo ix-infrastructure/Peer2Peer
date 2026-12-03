@@ -21,23 +21,27 @@
 //   holding just under the reserve can't add up without bound either.
 // - Parked connections get turns: resumed to finish the frame they are in,
 //   `slots` at a time plus as many as the room under the ceiling allows.
-//   Turns go round-robin across source address buckets, so a thousand
+//   The line is ordered by progress: a connection on its first turn for a
+//   message goes before one that has had several on the same message, and
+//   an address whose connections hold turns on unfinished messages moves its
+//   other connections back too (up to 4 levels). Within
+//   that, turns go round-robin across source address buckets, so a thousand
 //   connections from a few addresses get no more turns than one connection
-//   from somewhere else.
+//   from somewhere else. One turn in `backShare` goes to the far end of the
+//   line, so nobody waits forever.
 // - A turn that reads nothing by the next poll of the event loop ends at
 //   once; one that averages less than `minRate` (8 KiB/s, a quarter of a
 //   phone's 256 kbit/s uplink) ends as a stall; one that keeps up ends after
-//   `turnMaxMs` (2 s) and goes to the back of the line. A connection whose
-//   turn stalled cools down before its next one (doubling, at most 8 s).
-// - An address is moved behind the others only once several of its
-//   connections (`penaltyConns`) stalled within `penaltyMs`, so one staller
-//   behind a shared address doesn't slow its neighbours. Even then it gets
-//   one turn in `backShare`, its stalls age out, and a finished message
-//   clears a connection's. A connection that has waited `maxWaitMs` gets the
-//   next turn whatever its address.
-// - Nothing is closed for being slow. Only past the ceiling, a connection
-//   partway through a message that has read nothing at all for `deadMs`
-//   (10 s), over at least two turns, is closed.
+//   `turnMaxMs` (2 s), and its next turn comes after those with less
+//   progress used. A connection whose turn stalled cools down before its
+//   next one (doubling, at most 8 s). An address goes further back only once
+//   several of its connections (`penaltyConns`) stalled within `penaltyMs`.
+// - Nothing is closed for being slow under the ceiling. Past it, a
+//   connection is closed when its current message has had `turnCap` turns
+//   (10: a sender keeping up 8 KiB/s needs at most 6 for a maximum frame), or
+//   when it has read nothing at all for `deadMs` (10 s) over two turns.
+// - While the budget holds a connection paused, the heartbeat doesn't close
+//   it for a pong it couldn't read (Relay.heartbeat).
 // - What a paused connection has already read stays held: its reserve or a
 //   socket read past it, and over its turns up to a whole frame. That
 //   per-connection floor is why the connection limits must fit the memory
@@ -160,8 +164,13 @@ export class InboundConn {
   stalls = 0;
   /** Its turns in a row that read nothing at all. */
   emptyTurns = 0;
-  /** When it was parked (or last finished cooling down), and when it last read anything (ms). */
-  parkedAt = 0;
+  /** Turns that read something on its current message (reset when a message finishes). */
+  msgTurns = 0;
+  /** Of those, the ones that ended without finishing it: what its address owes for it. */
+  owing = 0;
+  /** Its level in the line for turns, or -1 when it isn't in it. */
+  level = -1;
+  /** When it last read anything (ms). */
   lastReadAt = 0;
   turnStart = 0;
   turnBytes = 0;
@@ -200,8 +209,8 @@ export interface InboundOptions {
   penaltyMs?: number;
   /** One turn in this many goes to the addresses moved behind (when any wait). */
   backShare?: number;
-  /** A parked connection that has waited this long gets the next turn, whatever its address. */
-  maxWaitMs?: number;
+  /** Past the ceiling, a connection whose current message has had this many turns without finishing is closed. */
+  turnCap?: number;
   /** Past the ceiling, a connection partway through a message is closed once it has read nothing for this long over at least two turns. */
   deadMs?: number;
   now?: () => number;
@@ -227,11 +236,17 @@ export const INBOUND_COOL_MAX_MS = 8000;
 export const INBOUND_PENALTY_CONNS = 3;
 export const INBOUND_PENALTY_MS = 30_000;
 export const INBOUND_BACK_SHARE = 4;
-/** Under the 30 s heartbeat, so a paused connection reads its pong in time. */
-export const INBOUND_MAX_WAIT_MS = 20_000;
+/**
+ * A sender keeping up 8 KiB/s reads at least 16 KiB in each 2 s turn, so it
+ * finishes a maximum (96 KiB) frame in 6; 10 leaves room for a turn or two
+ * that find nothing yet. A slower sender is closed only past the ceiling.
+ */
+export const INBOUND_TURN_CAP = 10;
 export const INBOUND_DEAD_MS = 10_000;
 /** One socket read: Node reads TCP in chunks of up to 64 KiB. */
 export const SOCKET_READ_BYTES = 64 * 1024;
+/** How far back an address's unfinished turns can move its other connections. */
+const OWED_LEVELS = 4;
 /** How often a turn's rate and length are checked. */
 const TURN_CHECK_MS = 250;
 
@@ -278,8 +293,6 @@ const defaultAfterPoll = (fn: () => void): (() => void) => {
 
 interface Bucket {
   readonly name: string;
-  /** Parked connections ready for a turn, oldest first. */
-  readonly queue: Set<InboundConn>;
   /** Its connections whose turns stalled, and when each last did. */
   readonly stalled: Map<InboundConn, number>;
 }
@@ -293,13 +306,25 @@ export class InboundBudget {
   kills = 0;
   desyncs = 0;
   readonly ceilingBytes: number;
+  /** Per-address stall records (for moving an address behind). */
   private readonly buckets = new Map<string, Bucket>();
-  /** Buckets with connections ready for a turn, round-robin: the front group, and the addresses moved behind. */
-  private readonly front = new Map<string, Bucket>();
-  private readonly back = new Map<string, Bucket>();
-  /** Every connection ready for a turn, in the order it got ready (for maxWaitMs). */
-  private readonly waiting = new Set<InboundConn>();
+  /**
+   * The line for turns: one level per turn a connection has already had on
+   * its current message (0 = a new message), plus 2 for an address moved
+   * behind. Each level is round-robin across addresses, FIFO within one.
+   */
+  private readonly levels: Map<string, Set<InboundConn>>[];
+  /**
+   * Per address: turns its connections have used on messages they haven't
+   * finished yet. An address whose connections keep taking turns without
+   * finishing moves its other connections back too (up to 4 levels), so a
+   * staller with many connections can't keep a fresh one in front every
+   * round; an honest address finishes its messages and owes nothing.
+   */
+  private readonly owed = new Map<string, number>();
+  private ready = 0;
   private picks = 0;
+  private backCursor = 0;
   private queued = 0;
   private readonly active = new Set<InboundConn>();
   /** Connections holding bytes, for parking all of them at the ceiling. */
@@ -320,13 +345,14 @@ export class InboundBudget {
       penaltyConns: INBOUND_PENALTY_CONNS,
       penaltyMs: INBOUND_PENALTY_MS,
       backShare: INBOUND_BACK_SHARE,
-      maxWaitMs: INBOUND_MAX_WAIT_MS,
+      turnCap: INBOUND_TURN_CAP,
       deadMs: INBOUND_DEAD_MS,
       now: Date.now,
       schedule: defaultSchedule,
       afterPoll: defaultAfterPoll,
       ...opts,
     } as Required<Omit<InboundOptions, "ceilingBytes">>;
+    this.levels = Array.from({ length: this.o.turnCap + 3 + OWED_LEVELS }, () => new Map<string, Set<InboundConn>>());
   }
 
   get budgetBytes(): number {
@@ -351,9 +377,14 @@ export class InboundBudget {
     return n;
   }
 
-  /** Whether the heartbeat should leave `c` alone: the budget holds it paused, and it read something recently enough. */
-  heldPaused(c: InboundConn, withinMs: number): boolean {
-    return c.parked && this.o.now() - c.lastReadAt < withinMs;
+  /**
+   * Whether the heartbeat should leave `c` alone: the budget holds it paused,
+   * so it can't have read its pong. That lasts for its whole wait; the
+   * connection limits bound how many wait, and past the ceiling the turn cap
+   * and the no-progress close bound how long.
+   */
+  heldPaused(c: InboundConn): boolean {
+    return c.parked;
   }
 
   private get over(): boolean {
@@ -421,9 +452,10 @@ export class InboundBudget {
     if (c.held === 0) this.holders.delete(c);
     if (this.held <= this.o.budgetBytes) this.ceilingHit = false;
     if (kind === "message") {
-      // A finished message: whatever stalled before, this connection is making progress.
+      // A finished message: a new one starts at the front of the line, with a clean record.
       c.stalls = 0;
-      this.buckets.get(c.group)?.stalled.delete(c);
+      this.settle(c);
+      this.unstall(c);
     }
     if (c.draining && kind === "message") {
       this.endTurn(c);
@@ -440,12 +472,22 @@ export class InboundBudget {
     if (c.untracked) return;
     this.forget(c);
     c.untracked = true;
-    const b = this.buckets.get(c.group);
-    if (b) {
-      b.stalled.delete(c);
-      if (b.queue.size === 0 && b.stalled.size === 0) this.buckets.delete(b.name);
-    }
+    this.settle(c);
+    this.unstall(c);
     this.pump();
+  }
+
+  /** `c`'s message is over (finished, or the connection closed): its turns no longer count against its address. */
+  private settle(c: InboundConn): void {
+    if (c.owing > 0) this.owe(c.group, -c.owing);
+    c.owing = 0;
+    c.msgTurns = 0;
+  }
+
+  private owe(group: string, n: number): void {
+    const v = (this.owed.get(group) ?? 0) + n;
+    if (v > 0) this.owed.set(group, v);
+    else this.owed.delete(group);
   }
 
   private forget(c: InboundConn): void {
@@ -457,34 +499,21 @@ export class InboundBudget {
     if (c.parked) this.unpark(c);
   }
 
-  private bucket(name: string): Bucket {
-    let b = this.buckets.get(name);
-    if (!b) this.buckets.set(name, (b = { name, queue: new Set(), stalled: new Map() }));
-    return b;
+  private unstall(c: InboundConn): void {
+    const b = this.buckets.get(c.group);
+    if (b?.stalled.delete(c) && b.stalled.size === 0) this.buckets.delete(b.name);
   }
 
   /** At least penaltyConns distinct connections from this address stalled within penaltyMs. */
-  private isPenalized(b: Bucket, now: number): boolean {
+  private isPenalized(b: Bucket | undefined, now: number): boolean {
+    if (!b) return false;
     let n = 0;
     for (const [c, at] of b.stalled) {
       if (now - at >= this.o.penaltyMs) b.stalled.delete(c);
       else n++;
     }
-    return n >= this.o.penaltyConns;
-  }
-
-  /** Puts `b` in the group it belongs to, if it has connections ready for a turn. */
-  private enlist(b: Bucket): void {
-    this.front.delete(b.name);
-    this.back.delete(b.name);
-    if (b.queue.size > 0) (this.isPenalized(b, this.o.now()) ? this.back : this.front).set(b.name, b);
-  }
-
-  private tidy(b: Bucket): void {
-    if (b.queue.size > 0) return;
-    this.front.delete(b.name);
-    this.back.delete(b.name);
     if (b.stalled.size === 0) this.buckets.delete(b.name);
+    return n >= this.o.penaltyConns;
   }
 
   private park(c: InboundConn): void {
@@ -493,20 +522,44 @@ export class InboundBudget {
     this.pauses++;
     c.pause();
     const wait = c.stalls > 0 ? Math.min(this.o.coolMaxMs, this.o.coolMs * 2 ** Math.min(20, c.stalls - 1)) : 0;
-    if (wait > 0) c.cancelCool = this.o.schedule(() => this.ready(c), wait);
-    else this.ready(c);
+    if (wait > 0) c.cancelCool = this.o.schedule(() => this.enqueue(c), wait);
+    else this.enqueue(c);
   }
 
-  /** `c` (parked) may have a turn now. */
-  private ready(c: InboundConn): void {
+  /** `c` (parked) joins the line for a turn, at the level its progress and address earn. */
+  private enqueue(c: InboundConn): void {
     c.cancelCool = undefined;
-    if (!c.parked) return;
-    c.parkedAt = this.o.now();
-    const b = this.bucket(c.group);
-    b.queue.add(c);
-    this.waiting.add(c);
-    if (!this.front.has(b.name) && !this.back.has(b.name)) this.enlist(b);
+    if (!c.parked || c.level >= 0) return;
+    this.place(c, this.levelOf(c));
     this.pump();
+  }
+
+  /** Where `c` belongs in the line now. */
+  private levelOf(c: InboundConn): number {
+    const behind = this.isPenalized(this.buckets.get(c.group), this.o.now()) ? 2 : 0;
+    const others = Math.min(OWED_LEVELS, (this.owed.get(c.group) ?? 0) - c.owing);
+    return Math.min(this.levels.length - 1, Math.min(c.msgTurns, this.o.turnCap) + others + behind);
+  }
+
+  private place(c: InboundConn, level: number): void {
+    c.level = level;
+    const lvl = this.levels[c.level]!;
+    let q = lvl.get(c.group);
+    if (!q) lvl.set(c.group, (q = new Set()));
+    q.add(c);
+    this.ready++;
+  }
+
+  /** Takes `c` out of the line (it keeps its address's place in the round). */
+  private dequeue(c: InboundConn): void {
+    if (c.level < 0) return;
+    const lvl = this.levels[c.level]!;
+    const q = lvl.get(c.group);
+    if (q?.delete(c)) {
+      this.ready--;
+      if (q.size === 0) lvl.delete(c.group);
+    }
+    c.level = -1;
   }
 
   private unpark(c: InboundConn): void {
@@ -514,9 +567,7 @@ export class InboundBudget {
     this.queued--;
     c.cancelCool?.();
     c.cancelCool = undefined;
-    this.waiting.delete(c);
-    const b = this.buckets.get(c.group);
-    if (b?.queue.delete(c)) this.tidy(b);
+    this.dequeue(c);
   }
 
   private endTurn(c: InboundConn): void {
@@ -526,34 +577,60 @@ export class InboundBudget {
     c.cancelTurn = undefined;
   }
 
-  /** The next connection to get a turn, or undefined. */
+  /**
+   * The next connection for a turn: from the lowest level waiting (the least
+   * progress used on the current message, then addresses not moved behind),
+   * except that every backShare-th turn goes to the levels behind it in
+   * rotation, so nobody waits forever. Round-robin across addresses within a
+   * level.
+   */
   private next(): InboundConn | undefined {
-    const now = this.o.now();
-    // Nobody waits past maxWaitMs, whatever its address.
-    const oldest = this.waiting.values().next().value as InboundConn | undefined;
-    if (oldest && now - oldest.parkedAt >= this.o.maxWaitMs) return oldest;
-    // Weighted, not strict: every backShare-th turn goes to the addresses moved behind.
-    this.picks++;
-    const useBack = this.back.size > 0 && (this.front.size === 0 || this.picks % this.o.backShare === 0);
-    const group = useBack ? this.back : this.front;
     for (;;) {
-      const b = group.values().next().value as Bucket | undefined;
-      if (!b) return undefined;
-      // Penalties lapse: an address whose stalls aged out goes back to the front.
-      if (useBack && !this.isPenalized(b, now)) {
-        this.enlist(b);
-        if (group.size === 0) return this.next();
-        continue;
+      const c = this.candidate();
+      if (!c) return undefined;
+      // Its address may have used turns since it joined the line: if it now
+      // belongs further back, it moves there and the pick goes on.
+      const now = this.levelOf(c);
+      if (now <= c.level) {
+        this.dequeue(c);
+        return c;
       }
-      group.delete(b.name);
-      group.set(b.name, b);
-      return b.queue.values().next().value as InboundConn;
+      this.dequeue(c);
+      this.place(c, now);
     }
+  }
+
+  /** The connection the rules pick from the line as it stands (not taken out of it yet). */
+  private candidate(): InboundConn | undefined {
+    let lo = -1;
+    for (let i = 0; i < this.levels.length && lo < 0; i++) if (this.levels[i]!.size > 0) lo = i;
+    if (lo < 0) return undefined;
+    this.picks++;
+    let pick = lo;
+    if (this.picks % this.o.backShare === 0) {
+      // The next level behind `lo` after the one served last time, wrapping around.
+      const n = this.levels.length;
+      for (let k = 1; k <= n; k++) {
+        const i = (this.backCursor + k) % n;
+        if (i > lo && this.levels[i]!.size > 0) {
+          pick = i;
+          this.backCursor = i;
+          break;
+        }
+      }
+    }
+    const lvl = this.levels[pick]!;
+    const [group, q] = lvl.entries().next().value as [string, Set<InboundConn>];
+    const c = q.values().next().value as InboundConn;
+    // The address goes to the back of the round.
+    lvl.delete(group);
+    lvl.set(group, q);
+    return c;
   }
 
   /** Gives turns while there are slots. */
   private pump(): void {
-    while (this.waiting.size > 0) {
+    while (this.ready > 0) {
       const room = Math.max(0, Math.floor((this.ceilingBytes - this.held) / this.o.slotBytes));
       if (this.active.size >= this.o.slots + room) return;
       const c = this.next();
@@ -567,23 +644,19 @@ export class InboundBudget {
     c.draining = true;
     c.turnBytes = 0;
     c.turnStart = this.o.now();
+    c.msgTurns++;
     this.active.add(c);
     // A turn that read nothing by the first poll has nothing to read: it ends at once.
     const cancelEmpty = this.o.afterPoll(() => {
-      if (c.draining && c.turnBytes === 0) this.stall(c, true);
+      if (c.draining && c.turnBytes === 0) this.endUnfinished(c, "empty");
     });
     // Then it goes on while it keeps up minRate on average, up to turnMaxMs.
     let cancelCheck = () => {};
     const check = () => {
       if (!c.draining) return;
       const ms = this.o.now() - c.turnStart;
-      if (ms >= 1000 && (c.turnBytes * 1000) / ms < this.o.minRate) return this.stall(c, false);
-      if (ms >= this.o.turnMaxMs) {
-        // Long enough, at a fair rate: back of the line, no penalty.
-        this.endTurn(c);
-        if (this.mustPark(c)) this.park(c);
-        return this.pump();
-      }
+      if (ms >= 1000 && (c.turnBytes * 1000) / ms < this.o.minRate) return this.endUnfinished(c, "slow");
+      if (ms >= this.o.turnMaxMs) return this.endUnfinished(c, "cap");
       cancelCheck = this.o.schedule(check, TURN_CHECK_MS);
     };
     cancelCheck = this.o.schedule(check, TURN_CHECK_MS);
@@ -595,28 +668,45 @@ export class InboundBudget {
   }
 
   /**
-   * `c`'s turn read nothing (`empty`) or kept up less than minRate. It cools
-   * down before its next turn, and its address is moved behind once several
-   * of its connections stall. Only past the ceiling, a connection partway
-   * through a message that has read nothing at all for deadMs, over at least
-   * two turns, is closed: it holds memory and makes no progress.
+   * `c`'s turn ended before its message did: it read nothing (`empty`), kept
+   * up less than minRate (`slow`), or used the whole turn at a fair rate
+   * (`cap`, no penalty). Empty and slow turns are stalls: a cooldown before
+   * the next turn, and the address is moved behind once several of its
+   * connections stall. Every turn counts toward the message's turns, so the
+   * next one comes after connections with less progress used.
+   *
+   * Closed, only past the ceiling: a connection whose current message has had
+   * turnCap turns that read something without finishing (a sender keeping up
+   * minRate finishes a maximum frame in at most 6), or that has read nothing
+   * at all for deadMs over at least two turns.
    */
-  private stall(c: InboundConn, empty: boolean): void {
+  private endUnfinished(c: InboundConn, why: "empty" | "slow" | "cap"): void {
     if (!c.draining) return;
     this.endTurn(c);
-    this.stallCount++;
-    c.stalls++;
-    if (empty) c.emptyTurns++;
-    const b = this.bucket(c.group);
-    b.stalled.set(c, this.o.now());
-    if (empty && this.overCeiling && c.held > 0 && c.emptyTurns >= 2 && this.o.now() - c.lastReadAt >= this.o.deadMs) {
+    // A turn that found nothing to read used none of the message's progress
+    // (often the sender's next bytes were simply still on their way), so it
+    // doesn't move the connection back in the line or toward the turn cap.
+    if (why === "empty") c.msgTurns--;
+    else {
+      c.owing++;
+      this.owe(c.group, 1);
+    }
+    if (why !== "cap") {
+      this.stallCount++;
+      c.stalls++;
+      if (why === "empty") c.emptyTurns++;
+      let b = this.buckets.get(c.group);
+      if (!b) this.buckets.set(c.group, (b = { name: c.group, stalled: new Map() }));
+      b.stalled.set(c, this.o.now());
+    }
+    const dead = why === "empty" && c.emptyTurns >= 2 && this.o.now() - c.lastReadAt >= this.o.deadMs;
+    if (this.overCeiling && c.held > 0 && (c.msgTurns >= this.o.turnCap || dead)) {
       this.kills++;
       this.close(c);
       c.kill();
       return;
     }
     if (this.mustPark(c)) this.park(c);
-    if (this.front.has(b.name) || this.back.has(b.name)) this.enlist(b);
     this.pump();
   }
 }

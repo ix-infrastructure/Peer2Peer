@@ -631,10 +631,10 @@ export class Relay {
   private heartbeat(): void {
     if (this.members.enabled && this.members.expire()) this.enforceMembers();
     for (const c of this.conns) {
-      // A connection the inbound budget holds paused can't have read its pong.
-      // It gets a turn at least every 20 s (src/inbound.ts), so one that has
-      // read nothing for two heartbeats is dead, paused or not.
-      if (!c.alive && !this.inbound.heldPaused(c.inbound, 2 * HEARTBEAT_MS)) {
+      // A connection the inbound budget holds paused can't have read its pong:
+      // it is exempt for its whole wait. The connection limits bound how many
+      // wait, and past the ceiling the turn cap bounds how long (src/inbound.ts).
+      if (!c.alive && !this.inbound.heldPaused(c.inbound)) {
         c.ws.terminate();
         continue;
       }

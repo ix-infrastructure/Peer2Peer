@@ -342,10 +342,9 @@ describe("InboundBudget", () => {
     readPartial(b, other, 40 * KiB);
     poll(); // the staller's turn ends; it cools down
     expect(b.penalized).toBe(0);
-    // Round-robin: "other" is next, then "shared" again (the neighbour).
-    expect(other.s.paused).toBe(false);
-    poll();
+    // The neighbour's turn comes in the normal round (its address joined the line before "other").
     expect(neighbour.s.paused).toBe(false);
+    expect(staller.s.paused).toBe(true);
     b.read(neighbour, rest);
     b.release(neighbour, "message");
     expect(neighbour.held).toBe(0);
@@ -394,25 +393,62 @@ describe("InboundBudget", () => {
     expect(b.penalized).toBe(0);
   });
 
-  it("a connection that has waited maxWaitMs gets the next turn, whatever its address", () => {
-    const { b, conn, poll, advance } = setup({ slots: 1, budgetBytes: 64 * KiB, penaltyConns: 1, backShare: 1_000_000, maxWaitMs: 20_000, minRate: 0, turnMaxMs: 1e9, coolMs: 1e9, coolMaxMs: 1e9 });
-    overflow(b, conn, 75 * KiB);
-    readPartial(b, conn("P"), 40 * KiB);
-    poll(); // its turn is empty: address P is moved behind
-    expect(b.penalized).toBe(1);
-    // One connection holds the only slot; then p (from P) and three others wait.
-    const o = conn("o");
-    const orest = readPartial(b, o, 40 * KiB);
-    b.read(o, orest.subarray(0, KiB));
-    poll();
-    const p = conn("P");
-    readPartial(b, p, 40 * KiB);
-    for (let i = 0; i < 3; i++) readPartial(b, conn(`f${i}`), 40 * KiB);
-    advance(20_000);
-    b.read(o, orest.subarray(KiB));
-    b.release(o, "message");
-    // Without maxWaitMs, the front group would go first (backShare is huge).
-    expect(p.s.paused).toBe(false);
+  it("orders turns by progress: an honest sender gets through a trickle attack, and the tricklers are closed at the turn cap", () => {
+    // The reviewer's attack, scaled down: 200 connections from 31 addresses, each holding
+    // more than its reserve past the ceiling, each sending exactly 8 KiB/s on its turns and
+    // never finishing. A turn that keeps up costs nothing, so no stall penalty applies.
+    const { b, conn, advance } = setup({ slots: 4, budgetBytes: 512 * KiB, ceilingBytes: 1 * MiB, turnCap: 10 });
+    const attackers = Array.from({ length: 200 }, (_, i) => conn(`a${i % 31}`));
+    const head = frame(5000 * KiB, { fin: false });
+    const at = new Map<InboundConn, number>();
+    for (const c of attackers) {
+      b.read(c, head.subarray(0, 20 * KiB)); // 4 MB: past the ceiling
+      at.set(c, 20 * KiB);
+    }
+    const trickle = () => {
+      for (const c of attackers) {
+        if (!c.draining) continue;
+        const x = at.get(c)!;
+        b.read(c, head.subarray(x, x + 2 * KiB)); // 8 KiB/s
+        at.set(c, x + 2 * KiB);
+      }
+    };
+    // Three and a half minutes in: the attackers have had turns on their messages.
+    for (let i = 0; i < 840; i++) {
+      advance(250);
+      trickle();
+    }
+    const honest = conn("honest");
+    const f = frame(60 * 1024);
+    let sent = 20 * KiB;
+    b.read(honest, f.subarray(0, sent));
+    let ms = 0;
+    while (honest.held > 0 || sent < f.length) {
+      advance(250);
+      ms += 250;
+      trickle();
+      if (honest.draining && sent < f.length) {
+        const next = Math.min(f.length, sent + 8 * KiB); // 32 KB/s
+        b.read(honest, f.subarray(sent, next));
+        sent = next;
+        if (sent === f.length) b.release(honest, "message");
+      }
+      expect(honest.s.killed).toBe(false);
+      if (ms > 120_000) break;
+    }
+    expect(honest.held).toBe(0);
+    // Its first turn comes before every connection that has already had turns on its message,
+    // and its second before those that have had more.
+    // (A FIFO of 200 connections taking 2 s turns, 4 at a time, would be 100 s.)
+    expect(ms).toBeLessThanOrEqual(4_000);
+    // The tricklers, past the ceiling, are closed once their messages reach the turn cap.
+    for (let i = 0; i < 4000 && b.held > b.ceilingBytes; i++) {
+      advance(250);
+      trickle();
+    }
+    expect(attackers.filter((c) => c.s.killed).length).toBeGreaterThan(0);
+    expect(b.kills).toBe(attackers.filter((c) => c.s.killed).length);
+    expect(b.held).toBeLessThanOrEqual(b.ceilingBytes);
   });
 
   it("a pong doesn't end a turn: only a finished message does", () => {
@@ -484,7 +520,7 @@ describe("the heartbeat and the inbound budget", () => {
     await r?.close();
   });
 
-  it("doesn't close a connection for a pong it couldn't read while the budget held it paused, for a bounded time", async () => {
+  it("doesn't close a connection for a pong it couldn't read while the budget held it paused", async () => {
     r = await startRelay();
     const c = await TestClient.connect(r.url);
     const internals = r.relay as unknown as { conns: Set<{ alive: boolean; inbound: InboundConn }>; heartbeat(): void };
@@ -496,8 +532,8 @@ describe("the heartbeat and the inbound budget", () => {
     internals.heartbeat();
     internals.heartbeat();
     expect(c.ws.readyState).toBe(c.ws.OPEN);
-    // Paused, but nothing read for two heartbeats (it gets a turn every 20 s): dead, closed.
-    conn.inbound.lastReadAt = Date.now() - 61_000;
+    // Not paused, and silent through a heartbeat: closed as before.
+    conn.inbound.parked = false;
     conn.alive = false;
     internals.heartbeat();
     expect(await c.closed).toBeGreaterThan(0);

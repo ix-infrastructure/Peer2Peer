@@ -13,8 +13,12 @@
 //               sending a 5 KiB fragment of a message every 200 ms (under the
 //               relay's 16 KiB reserve at first), 18 of them (90 KiB, under the
 //               frame limit), never finishing it; ws answers pings meanwhile
+//   hold        the memory worst case: 1,440 authenticated connections from 36
+//               IPv6 /64s, each writing 95 KiB of a 96 KiB frame at once, then
+//               one more byte a second (run it with RELAY_ENV=LIMIT_MAX_CONNECTIONS=1500
+//               and SECS=60)
 //
-// Usage: node bench/container-flood.mjs <port> <metricsPort> [seconds] [near-limit|fragments]
+// Usage: node bench/container-flood.mjs <port> <metricsPort> [seconds] [near-limit|fragments|hold]
 // Only 127.0.0.1: container-flood.sh runs it inside the relay container's
 // network namespace.
 
@@ -70,11 +74,11 @@ const rawFrame = (opcode, fin, payload) => {
   return Buffer.concat([h, payload]);
 };
 let loops = [];
-if (ATTACK === "fragments") {
-  // 160 /64s × 25 connections: inside the per-/64 connection, auth and new-device limits.
+if (ATTACK === "fragments" || ATTACK === "hold") {
+  // fragments: 160 /64s × 25 connections; hold: 36 /64s × 40 (1,440, under a 1,500-connection limit): inside the per-/64 connection, auth and new-device limits.
   await Promise.all(
-    Array.from({ length: 160 }, async (_, i) => {
-      for (let k = 0; k < 25; k++) {
+    Array.from({ length: ATTACK === "hold" ? 36 : 160 }, async (_, i) => {
+      for (let k = 0; k < (ATTACK === "hold" ? 40 : 25); k++) {
         try {
           conns.push(await authed(port, makeDevice("attacker"), { xff: `2001:db8:${(i + 1).toString(16)}::1`, timeoutMs: 30_000 }));
         } catch {
@@ -93,7 +97,28 @@ if (ATTACK === "fragments") {
 const before = await stats();
 await Promise.all([small.call("reset"), large.call("reset"), slow.call("reset")]);
 
-if (ATTACK === "fragments") {
+if (ATTACK === "hold") {
+  // Each connection writes 95 KiB of a frame declared 96 KiB long at once, then 1 byte
+  // a second: it never finishes in the run, and always has a little progress to show.
+  const len = 96 * 1024 - 64;
+  const h = Buffer.alloc(14);
+  h[0] = 0x81;
+  h[1] = 0x80 | 127;
+  h.writeUInt32BE(len, 6);
+  const body = Buffer.alloc(95 * 1024, 0x78);
+  loops = conns.map(async (c, i) => {
+    c.onFrame = count;
+    await sleep((i % 100) * 10);
+    if (!c.open) return;
+    c.ws._autoPong = false; // a pong would land inside the frame; this attacker simply doesn't answer pings
+    c.ws._socket.write(Buffer.concat([h, body]));
+    frames++;
+    for (let k = 0; !stop && c.open && k < len - body.length - 1; k++) {
+      await sleep(1000);
+      c.ws._socket.write(Buffer.from("x"));
+    }
+  });
+} else if (ATTACK === "fragments") {
   const piece = Buffer.alloc(5 * 1024, 0x78);
   loops = conns.map(async (c, i) => {
     c.onFrame = count;

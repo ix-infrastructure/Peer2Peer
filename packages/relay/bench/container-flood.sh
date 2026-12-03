@@ -13,6 +13,8 @@
 #   sh bench/container-flood.sh                       # compose.yaml's TCP receive buffers
 #   SYSCTL= sh bench/container-flood.sh               # the kernel's default buffers
 #   ATTACK=fragments sh bench/container-flood.sh      # 4,000 connections each growing an unfinished message
+#   ATTACK=hold SECS=60 RELAY_ENV="LIMIT_MAX_CONNECTIONS=1500 LIMIT_MAX_UNAUTH_CONNECTIONS=500" \
+#     sh bench/container-flood.sh                     # the memory worst case at relay.env.example's limits
 #   REPO=/path/to/another/checkout sh bench/container-flood.sh   # another build of the relay (e.g. main)
 #
 # The driver (container-flood.mjs) runs in a second container that shares the
@@ -25,6 +27,11 @@ REPO=$(cd "${REPO:-$here/../../..}" && pwd)
 IMAGE=${IMAGE:-node:22.23.2-bookworm-slim@sha256:48e4b67d85f87bd551df43704e24d252f56cc5f8e9718841aace50f19948f0f9}
 SYSCTL=${SYSCTL-net.ipv4.tcp_rmem=4096 16384 32768}
 ATTACK=${ATTACK:-near-limit}
+SECS=${SECS:-20}
+# Extra relay settings, e.g. RELAY_ENV="LIMIT_MAX_CONNECTIONS=1500 LIMIT_MAX_UNAUTH_CONNECTIONS=500".
+RELAY_ENV=${RELAY_ENV:-}
+envs=""
+for kv in $RELAY_ENV; do envs="$envs -e $kv"; done
 NAME=p2p-relay-flood-$$
 SAMPLES=$(mktemp)
 
@@ -37,7 +44,7 @@ trap cleanup EXIT INT TERM
 
 docker run -d --name "$NAME" -m 512m --memory-swap 512m --cpus 1.0 ${SYSCTL:+--sysctl "$SYSCTL"} \
   -e PORT=8080 -e HOST=127.0.0.1 -e METRICS_HOST=127.0.0.1 -e METRICS_PORT=9464 -e DEBUG_STATS=1 -e TRUST_PROXY=1 \
-  -e DB_PATH=/tmp/relay.db -e RELAY_URL=wss://relay.load.test/v3 -e LOG_LEVEL=warn \
+  -e DB_PATH=/tmp/relay.db -e RELAY_URL=wss://relay.load.test/v3 -e LOG_LEVEL=warn $envs \
   -v "$REPO:/app:ro" "$IMAGE" node /app/packages/relay/dist/bin.js >/dev/null
 i=0
 until docker exec "$NAME" node -e "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))" >/dev/null 2>&1; do
@@ -55,7 +62,7 @@ SAMPLER=$!
 
 # The driver comes from this checkout (its relay package mounted whole, for node_modules), whichever relay REPO holds.
 docker run --rm --network "container:$NAME" -v "$here/../../..:/driver:ro" "$IMAGE" \
-  node /driver/packages/relay/bench/container-flood.mjs 8080 9464 20 "$ATTACK" || true
+  node /driver/packages/relay/bench/container-flood.mjs 8080 9464 "$SECS" "$ATTACK" || true
 
 kill "$SAMPLER" 2>/dev/null || true
 SAMPLER=
