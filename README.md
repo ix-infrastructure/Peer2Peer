@@ -290,7 +290,7 @@ More detail: [Getting started](docs/getting-started.md) · [CLI reference](packa
 | **`p2p tui`** | A full-screen terminal UI for when no agent is open: people and their live sessions, held items, messages with delivery receipts, sending, and relay health. See [Terminal UI](packages/p2p/README.md#terminal-ui). |
 | **Ix extension (opt-in)** | Share Ix notes, subgraph references and blast-radius reports, and get *semantic* conflict flags. Ix is optional and recommended; Peer2Peer never installs it for you. See [Extensions](docs/extensions.md). |
 
-**On the roadmap** (not built yet): published npm packages, richer footprints and overlap detection, project circles and open-source discovery, circle compute (shared CI runners and local model inference within a trusted circle), a generic adapter for local and open-source models and more agents, metadata privacy (sealed sender, cover traffic, relay-to-relay onion routing, opt-in Tor). See [docs/roadmap.md](docs/roadmap.md).
+**On the roadmap** (not built yet): a global relay network (a public directory, automatic relay picking and a network map), unique usernames, a shared team graph, richer footprints and overlap detection, project circles and open-source discovery, circle compute (shared CI runners and local model inference within a trusted circle), a generic adapter for local and open-source models and more agents, metadata privacy (sealed sender, cover traffic, relay-to-relay onion routing, opt-in Tor). See [docs/roadmap.md](docs/roadmap.md) and the [roadmap discussion](https://github.com/ix-infrastructure/Peer2Peer/discussions/149).
 
 ## How it works
 

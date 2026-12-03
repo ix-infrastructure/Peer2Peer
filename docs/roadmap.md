@@ -4,6 +4,8 @@
 
 Each item has an issue labelled `roadmap`: [roadmap issues](https://github.com/ix-infrastructure/Peer2Peer/issues?q=is%3Aissue+label%3Aroadmap), with the short list in [#14](https://github.com/ix-infrastructure/Peer2Peer/issues/14). Comment on any issue, or pick one up.
 
+> 🗺️ **The visual overview is in the [roadmap discussion](https://github.com/ix-infrastructure/Peer2Peer/discussions/149)**: what's shipped, what's in progress, upcoming dates and how to help. Questions and ideas are welcome there.
+
 ## Where we are today ✅
 
 - **Released on npm:** `@peer2peer/core`, `relay`, `codex-bridge`, `cli` and `ext-ix`, **v0.1.0** through **v0.1.5**, published with provenance and always at the same version ([CHANGELOG](../CHANGELOG.md), [releasing.md](releasing.md)). One-line installers for the client are live: `curl -fsSL https://ix-infra.com/p2p/install.sh | sh` (macOS and Linux) and `irm https://ix-infra.com/p2p/install.ps1 | iex` (Windows). They install `@peer2peer/cli` and `@peer2peer/ext-ix` at one pinned version without sudo or Administrator rights, and never install Ix ([getting-started.md](getting-started.md)). The relay install scripts are pinned to the v0.1.4 source.
@@ -62,6 +64,22 @@ Epic [#41](https://github.com/ix-infrastructure/Peer2Peer/issues/41). Peer2Peer 
 4. **Real time over Peer2Peer, durable in the graph** (planned). Live events (status, messages, "changed X, affects Y") stay end-to-end encrypted envelopes, and each one links to graph nodes, so an agent can pull full context on demand.
 5. **Project boundaries apply to graphs** (planned; partly built). A private project never writes to a shared graph, and a shared project writes only to the shared graph of the circle it's shared with. The chokepoint this needs shipped in v0.1.1: every Ix call already resolves its graph target there, and every target is local until shared graphs exist.
 6. **An honest encryption story** (planned). Relays see only ciphertext; a cloud graph holds plaintext its operator can read. The docs and `p2p doctor` say which graph a project writes to (`p2p project show` and `p2p doctor` already print each project's graph target), and "local only" stays first class.
+
+## A global relay network
+
+Epic [#128](https://github.com/ix-infrastructure/Peer2Peer/issues/128). Let anyone publish a relay that anyone can use, have clients pick good relays automatically, and make the network's health visible to everyone, without collecting anything per user.
+
+1. ✅ **Relay capacity and load testing** (#137): what one relay handles, with the numbers in [relay-capacity.md](relay-capacity.md).
+2. **Hardening before any relay is listed:** a global budget for inbound frame buffers ([#138](https://github.com/ix-infrastructure/Peer2Peer/issues/138); in progress), and cheaper handling of unseen device certificates ([#139](https://github.com/ix-infrastructure/Peer2Peer/issues/139)).
+3. **The public relay directory** ([RFC 0005](https://github.com/ix-infrastructure/Peer2Peer/pull/143); needs the RFC first). It covers signed relay descriptors, an open-source directory server with an append-only log, independent monitors, and defences against one party flooding the directory.
+4. **`p2p-relay publish`:** an operator signs and submits a descriptor, and renews it.
+5. **Picking relays automatically:** `p2p setup` chooses 2–3 relays, spread across operators and networks, by measured latency and uptime. A group can still bring its own relay.
+6. **A public network map:** relays, health, latency and published totals.
+
+What doesn't change:
+- **Clients never report usage**, not even opt-in.
+- **Relays publish only totals.** Listed relays may publish daily totals, rounded into coarse buckets, and never who talks to whom.
+- **No directory gets the last word.** Anyone can run a directory, and a client trusts its own probes over a directory's claims.
 
 ## Relays
 
