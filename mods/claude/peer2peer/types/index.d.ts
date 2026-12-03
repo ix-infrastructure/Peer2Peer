@@ -71,6 +71,14 @@ export type SessionFields = {
   viewerRule?: string
   /** The local session the event is for, when the CLI knows it. */
   toSession?: string
+  /**
+   * From one of this user's own sessions (the CLI's local record, never the wire): `person` for the
+   * person's own terminal session, `agent` for any other (and for every other device: unknown counts as
+   * agent). `fromRef` names the sending session on this device. Whether `p2p own-agents` lets an
+   * agent's message through is asked at delivery time (`p2p own-agents check <did>`), never stamped here.
+   */
+  via?: 'person' | 'agent'
+  fromRef?: string
 }
 
 export type IdleReason = 'idle' | 'exited' | 'expired'
@@ -134,7 +142,7 @@ export type P2PEvent =
       }
     }
   /** A rotation of this user's own identity that this device didn't publish (§2.8): shown loudly. */
-  | { kind: 'p2p.alert'; id: string; at: number; from: EventFrom; what: string; to?: string; fingerprint?: string; by?: string; byLabel?: string; keyholder?: boolean; contest?: string }
+  | { kind: 'p2p.alert'; id: string; at: number; from: EventFrom; what: string; to?: string; fingerprint?: string; by?: string; byLabel?: string; keyholder?: boolean; contest?: string; daysLeft?: number; heldBy?: string[] }
   | { kind: 'p2p.friend'; id: string; at: number; from: EventFrom; friend: { userId: string; address: string }; via?: { label?: string; cid?: string; circleName?: string } }
   /** Someone redeemed one of this user's short invite codes; `remove` is the CLI command that undoes it. */
   | { kind: 'p2p.joined'; id: string; at: number; from: EventFrom; label?: string | null; cid?: string | null; circleName?: string | null; circleStatus?: 'added' | 'proposed' | 'failed'; code?: string; lid?: string; codeId?: string; remove?: string }
@@ -209,8 +217,8 @@ export type HeldItem = {
   choices?: { userId: string; address: string }[]
 }
 
-/** One `p2p doctor` check: ✓ ok, ✗ fail (with a fix), ? unknown (with what would tell). */
-export type DoctorCheck = { id: string; status: 'ok' | 'fail' | 'unknown'; title: string; detail: string; fix?: string }
+/** One `p2p doctor` check: ✓ ok, ✗ fail (with a fix), ? unknown (with what would tell), and a link to the docs that explain it. */
+export type DoctorCheck = { id: string; status: 'ok' | 'fail' | 'unknown'; title: string; detail: string; fix?: string; docs?: string }
 
 /** `p2p doctor [user] --json`. */
 export type DoctorResult = {
@@ -389,6 +397,8 @@ export type HeldMessage = {
   isUnclaimed?: boolean
   /** message: the CLI event to report delivery receipts for (the sender asked for them). */
   receiptEvent?: string
+  /** The held-queue bucket (capHeld) when it isn't the sender's userId: one per sending session of yours. */
+  bucket?: string
   /** share: what the model's ix_share would send, once the person presses Send. */
   share?: Omit<IxSendInput, 'fromSession'>
   /** share: SHA-256 of exactly the row text the person reviewed; Send acts only while it still matches. */
@@ -420,6 +430,12 @@ export type PendingItem = {
   isActivity?: boolean
   /** The peer who sent it; absent for this user's own devices and the mod's own notes. */
   from?: { userId: string; address: string }
+  /**
+   * This user's own session sent it (another device, or another session on this one): never held
+   * by the hold rule, but it may start at most TURNS_FROM_SELF turns per window; past that, `message`
+   * waits for Deliver (and its sender's receipt says so).
+   */
+  fromOwn?: { userId: string; address: string; isAgent?: boolean; did?: string }
   /** The held message it becomes if the hold rule turns against it before delivery. */
   message?: HeldMessage
   /** The CLI event a `shown` receipt is reported for once the model has it. */
@@ -541,6 +557,8 @@ export type Reveal =
   | { id: string; kind: 'invite'; text: string; code: string; message?: string }
   | { id: string; kind: 'joined'; text: string; userId: string; cid?: string; sharedSid?: string }
   | { id: string; kind: 'warning'; text: string }
+  /** `/peers history`: the person's messages, shown to them only (never in a command result the model reads). */
+  | { id: string; kind: 'history'; text: string }
   /** `/peers rotate`'s plan: the person drops devices (`dropped`), then presses Rotate or Cancel. */
   | {
       id: string

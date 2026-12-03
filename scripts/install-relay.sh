@@ -44,12 +44,12 @@
 #   P2P_DETECT_SYSTEMD (yes/no), P2P_DETECT_UID, P2P_DETECT_DATA_DEVICE, P2P_NODE_BIN,
 #   P2P_SOURCE_DIR (a checkout to build from).
 
-# TODO(first release): pin both after the first release, from its SHA256SUMS
-# asset (docs/releasing.md, step 5). release.yml attaches a deterministic
-# peer2peer-<ver>-src.tar.gz; GitHub's generated /archive/ tarballs aren't
-# guaranteed to be byte-stable, so the scripts never use those.
-RELAY_VERSION=""
-RELAY_SOURCE_SHA256=""
+# Pinned from the release's SHA256SUMS asset (docs/releasing.md, step 5).
+# release.yml attaches a deterministic peer2peer-<ver>-src.tar.gz; GitHub's
+# generated /archive/ tarballs aren't guaranteed to be byte-stable, so the
+# scripts never use those.
+RELAY_VERSION="0.1.5"
+RELAY_SOURCE_SHA256="aaeb7d2c96b6ddc56189b3acf487dff2845d6450dd5fb13400d9f9a0be28d38c"
 RELAY_SOURCE_URL_BASE="https://github.com/ix-infrastructure/Peer2Peer/releases/download"
 # TODO(first release): once releases publish a multi-arch image (for example on
 # GHCR), pull it by digest here instead of building locally.
@@ -196,8 +196,13 @@ detect_mem_mb() {
   if [ -r /proc/meminfo ]; then
     awk '/^MemTotal:/ { printf "%d\n", $2 / 1024 }' /proc/meminfo
   elif have sysctl; then
-    b=$(sysctl -n hw.memsize 2>/dev/null) && [ -n "$b" ] && echo $((b / 1048576))
+    # A failed sysctl must not abort main under set -e before the 2048 MB
+    # fallback runs (MEM_MB=${P2P_DETECT_MEM_MB-$(detect_mem_mb)}).
+    if b=$(sysctl -n hw.memsize 2>/dev/null) && [ -n "$b" ]; then
+      echo $((b / 1048576))
+    fi
   fi
+  return 0
 }
 
 detect_glibc() {

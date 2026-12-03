@@ -48,7 +48,7 @@ body:
     id: versions
     attributes:
       label: Versions
-      description: "`p2p --version`, Node (`node --version`), your OS, and your Claude Code or Codex version if relevant"
+      description: "`p2p version` (or `p2p --version` on 0.1.4 and earlier), Node (`node --version`), your OS, and your Claude Code or Codex version if relevant"
     validations:
       required: true
   - type: input

@@ -38,7 +38,7 @@ import type {
   TrustList,
   Whoami,
 } from '../types'
-import { inert, parseEvent, parseJson, takeLines } from './lib'
+import { inert, parseEvent, parseJson, takeLines, type HistoryRecord } from './lib'
 
 export type RunResult = { exitCode: number; stdout: string; stderr: string }
 export type Chunk = { stream: 'stdout' | 'stderr'; text: string }
@@ -52,7 +52,18 @@ export interface Exec {
    * and so does `signal` aborting, where the Exec can take one.
    */
   spawn(argv: readonly string[], init?: { signal?: AbortSignal }): AsyncGenerator<Chunk, unknown>
+  /**
+   * Reads the person token again (`<P2P_HOME>/cli/person.key`) after the CLI refused the one this
+   * Exec passes (`person_token_stale`: the CLI replaces it when an identity is created or restored).
+   * True when a different token is in use from now on.
+   */
+  refreshPersonToken?(): Promise<boolean>
 }
+
+/** The CLI refused the person token it was given before doing anything (packages/p2p/src/cli.ts). */
+const STALE_TOKEN = 'person_token_stale'
+/** What the person does when the token still can't be read again. */
+export const STALE_TOKEN_HINT = "Peer2Peer couldn't read the new person token: check that the person.key file named above exists and is readable by you, then run the command again (or reload the Peer2Peer plugin, or restart Claude Code)"
 
 export type Outcome<T> =
   | { ok: true; value: T; stderr: string }
@@ -79,17 +90,27 @@ export class P2P {
     // `--json` goes before any `--`, so it is always read as the flag.
     const dash = args.indexOf('--')
     const argv = dash < 0 ? [...args, '--json'] : [...args.slice(0, dash), '--json', ...args.slice(dash)]
+    const once = () => this.exec.run([...this.bin, ...argv], { timeoutMs: init.timeoutMs ?? TIMEOUT_MS, ...(init.stdin !== undefined ? { stdin: init.stdin } : {}) })
     let ran: RunResult
+    let parsed: Record<string, unknown> | null
     try {
-      ran = await this.exec.run([...this.bin, ...argv], { timeoutMs: init.timeoutMs ?? TIMEOUT_MS, ...(init.stdin !== undefined ? { stdin: init.stdin } : {}) })
+      ran = await once()
+      parsed = parseJson<Record<string, unknown>>(ran.stdout)
+      // The token went stale (an identity was created or restored since it was read): the CLI did
+      // nothing, so the command runs once more with the token read again.
+      if (ran.exitCode !== 0 && parsed?.error === STALE_TOKEN && (await this.exec.refreshPersonToken?.().catch(() => false))) {
+        ran = await once()
+        parsed = parseJson<Record<string, unknown>>(ran.stdout)
+      }
     } catch (e) {
       return { ok: false, error: 'cli_missing', reason: `could not run ${this.bin.join(' ')}: ${inert(String((e as Error)?.message ?? e))}`, stderr: '' }
     }
-    const parsed = parseJson<Record<string, unknown>>(ran.stdout)
     if (ran.exitCode === 0 && parsed !== null) return { ok: true, value: parsed as T, stderr: ran.stderr }
     const error = typeof parsed?.error === 'string' ? parsed.error : ran.exitCode === 0 ? 'unreadable' : 'failed'
     const last = ran.stderr.trim().split('\n').pop() ?? ''
-    const reason = typeof parsed?.reason === 'string' ? parsed.reason : last || `p2p ${args[0] ?? ''} exited ${ran.exitCode}`
+    const said = typeof parsed?.reason === 'string' ? parsed.reason : last || `p2p ${args[0] ?? ''} exited ${ran.exitCode}`
+    // Still refused after reading the token again (or it couldn't be read): how the person gets out of it.
+    const reason = error === STALE_TOKEN ? `${said}. ${STALE_TOKEN_HINT}` : said
 
     return { ok: false, error, reason: inert(reason), stderr: ran.stderr, ...(parsed ? { value: parsed } : {}) }
   }
@@ -150,8 +171,17 @@ export class P2P {
   }
 
   /** Loaded and enabled extensions (`p2p extensions`). */
-  extensions(): Promise<Outcome<{ extensions: { ns: string; name: string; version: string; commands: string[] }[]; enabled: string[] }>> {
+  extensions(): Promise<Outcome<{ extensions: { ns: string; name: string; version: string; commands: string[] }[]; enabled: string[]; ix?: unknown }>> {
     return this.call(['extensions'])
+  }
+
+  /**
+   * `p2p sandbox notice`: the one-time notice for the person when Claude Code's sandbox doesn't deny
+   * P2P_HOME (the CLI decides, and remembers it was shown). The mod never edits the person's settings
+   * itself: an agent's front end changing its own sandbox is what the deny is about.
+   */
+  sandboxNotice(): Promise<Outcome<{ notice?: string }>> {
+    return this.call<{ notice?: string }>(['sandbox', 'notice', '--front=claude'])
   }
 
   /** x:ix.* items peers sent (`p2p ix inbox`): ids, kinds, senders and framed digests. */
@@ -300,6 +330,15 @@ export class P2P {
     return this.call(['trust', 'check', '--', userId])
   }
 
+  /**
+   * `p2p own-agents check <did>`: whether a message from one of this user's agent sessions on device
+   * `did` skips the hold right now (`p2p own-agents deliver`, or `--devices` naming that device).
+   * Read at delivery time, never from the event.
+   */
+  ownAgentsCheck(did: string): Promise<Outcome<{ did: string; deliver: boolean }>> {
+    return this.call(['own-agents', 'check', '--', did])
+  }
+
   /** `p2p trust add|remove <user|circle:cid>`: only ever on the person's own command or button press. */
   trustChange(verb: 'add' | 'remove', target: string): Promise<Outcome<{ added?: string; removed?: string | null; kind: 'user' | 'circle'; address?: string; name?: string }>> {
     return this.call(['trust', verb, '--', target])
@@ -399,6 +438,22 @@ export class P2P {
     return this.call<DoctorResult>(['doctor', ...(user ? ['--', user] : [])], { timeoutMs: LONG_TIMEOUT_MS })
   }
 
+  /**
+   * `p2p history`: the person's view (everything on this device, or `inbox` only), or one session's
+   * own (`session`). Only ever for a /peers command the person typed: the CLI lets this front end's
+   * token read the person's inbox, so the mod never runs it for the model.
+   */
+  history(o: { session?: string; inbox?: boolean; since?: string; peer?: string; limit?: number }): Promise<Outcome<{ messages: HistoryRecord[]; truncated?: boolean; retention?: { days?: number; enabled?: boolean } }>> {
+    const args = ['history']
+    if (o.session) args.push(`--session=${o.session}`)
+    if (o.inbox) args.push('--inbox')
+    if (o.since) args.push(`--since=${o.since}`)
+    if (o.peer) args.push(`--peer=${o.peer}`)
+    if (o.limit !== undefined) args.push(`--limit=${o.limit}`)
+
+    return this.call(args)
+  }
+
   /** The relays this identity's document lists. */
   relays(): Promise<Outcome<{ relays: string[] }>> {
     return this.call(['relays'])
@@ -462,10 +517,15 @@ export class P2P {
    */
   project(args: readonly string[]): Promise<Outcome<Record<string, unknown>>> {
     const [verb = 'show', ...rest] = args
-    const flags = rest.filter(a => a === '--add' || a.startsWith('--person='))
+    const flags = rest.filter(a => a === '--add' || a === '--subfolders' || a.startsWith('--person='))
     const positionals = rest.filter(a => !a.startsWith('--'))
 
     return this.call(['project', verb, ...flags, ...(positionals.length ? ['--', ...positionals] : [])])
+  }
+
+  /** `p2p session show`: this session's bound projects, their policies and why it is private (the person's: it needs the token). */
+  sessionShow(sid: string): Promise<Outcome<Record<string, unknown>>> {
+    return this.call(['session', 'show', '--', sid])
   }
 
   /** `p2p session bound`: binds this session to the bound an own-session message it holds carried (narrowing only). */

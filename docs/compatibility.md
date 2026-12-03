@@ -94,7 +94,7 @@ Pre-release clients from before protocol 3.1 refuse an identity document with a 
 
 Migrated to it: receipts' `rcpt` (`{sid}`), status `agents` (`{all}`) and extension state (`{all}`).
 
-The outbox-downgrade edge of delivery receipts (a message sealed with `rcpt` and sent days later, after its recipient downgraded) becomes moot once both sides are 3.1: a 3.1 receiver ignores an `rcpt` it doesn't understand instead of rejecting the message. Until then, `rcpt` is still added only for a session that is live now, never on the offline path or the outbox-only path.
+The outbox-downgrade edge of delivery receipts (a message sealed with `rcpt` and sent days later, after its recipient downgraded) becomes moot once both sides are 3.1: a 3.1 receiver ignores an `rcpt` it doesn't understand instead of rejecting the message. Until then, `rcpt` is still added only for a session that is live now, never on the offline path, the outbox-only path, or a copy queued because the recipient's relays didn't take it (one already written to a relay connection is resent as sealed, so this edge remains for it).
 
 ### What this client never sends to an older one
 
@@ -136,6 +136,7 @@ Project boundaries (docs/concepts.md "Projects") change no envelope: a private p
   - Frames are requests, not signed objects: a relay ignores frame fields it doesn't know (an older relay ignores `admit`, which then admits nobody). A client that needs a frame field honoured checks the relay's features first. The operator's allowlist (`allow` and `deny`, `RELAY_ALLOW_*`) is local configuration, not wire format.
 - **Older relays.** A relay from before this lists none of these and counts as protocol 3.0 with the baseline frames. A client fetches the file on demand, caches it for a day (`relayInfo`, retried after an hour when a relay doesn't answer), and degrades: it publishes `dinfo` only where every relay lists `identity.lenient`.
 - **Older clients.** An older client never asks, and works with a newer relay as before (the matrix runs old clients against this tree's relay).
+- **Which code answers a send that fails two checks.** It was never specified, and relays may differ (protocol.md §5.4 and the review log's R-L1). From 0.1.5, the reference relay checks rate limits before the signature, so a send that is both over a limit and malformed gets `rate-limited` (or `undeliverable`) instead of `bad-envelope`. Clients of every version handle each of these codes. The CLI's outbox retries `rate-limited` with backoff, so such an envelope fails late rather than at once. Clients must not depend on the precedence.
 
 ## Seeing versions
 
@@ -150,22 +151,45 @@ Project boundaries (docs/concepts.md "Projects") change no envelope: a private p
 
 ## Testing across versions
 
-`scripts/compat/matrix.mjs` runs this tree's committed CLI bundle against the bundles committed at earlier refs. Each old CLI is `git show <ref>:mods/claude/peer2peer/bin/p2p.mjs`, so nothing is built. It runs over a local relay built from this tree, in both directions, and covers:
+`scripts/compat/matrix.mjs` runs this tree's committed CLI bundle against earlier releases, over a local relay built from this tree, in both directions: each scenario runs once with the new client as the one that invites, creates the circles and sends first, and once with the old one in that role.
 
-- invite and accept (short code);
-- statuses;
-- messages both ways;
-- delivery receipts where both sides have them, and their clean absence where one doesn't;
-- a circle create, invite and join;
-- the offline queue.
+### Baselines
 
-Every run asserts that no side rejected an envelope.
+- **Release tags (the default).** The previous two releases: the two highest `v<x.y.z>` tags reachable from `HEAD`, leaving out prereleases (`v0.2.0-rc.1`) and a tag on `HEAD` itself, so a release run on its own tag tests against the two before it. While fewer than two tags exist, 70b86c7 (the initial public release) fills in. Each old CLI is the bundle committed at the tag (`git show <tag>:mods/claude/peer2peer/bin/p2p.mjs`), with the ext-ix copy committed beside it, so nothing is built.
+- **npm, as users install it.** `--npm <version>` installs `@peer2peer/cli` at exactly that version, and `@peer2peer/ext-ix` at the same version when it is published, into a fresh temporary project: `npm install --ignore-scripts --save-exact --before=<that version's publish time>`, so a ranged dependency resolves to what existed when the release was published, never to something newer. Then each package's integrity in the lockfile is checked against the registry's `dist.integrity`, and `npm audit signatures` checks every installed package's registry signature and, where there is one, its provenance attestation. Each CLI runs in its own temporary home as its working directory, never in the checkout. The installed CLI runs from its `dist`, with its real dependencies, and finds ext-ix as its sibling, the way `npm i -g @peer2peer/cli @peer2peer/ext-ix` does. A version that isn't published is skipped with a notice (`--require-npm` makes that a failure). `--npm-releases` adds every release tag among the git baselines as its npm version, which is how CI and the release workflow run it.
+- **Before publishing.** `--tarballs .release/tarballs` installs the tarballs `scripts/release-pack.mjs` built, the same way, to try the installed layout of a version that isn't on npm yet.
+- `--refs` or `P2P_COMPAT_REFS` names other git refs; `--npm` or `P2P_COMPAT_NPM` other npm versions.
+
+### What it checks
+
+Every item runs in both directions, against every baseline:
+
+| Check | What it asserts |
+|---|---|
+| Invite and join | A short code (or, where the redeemer has invite links, the web link with its confirmation) makes the two friends both ways. |
+| Statuses | Each side sees the other's live session in `p2p ls`. |
+| Direct friend messages | A message from each side's session reaches the other's. |
+| Project boundaries | A session in an unshared project reaches nobody, an older peer included: its status goes to no one, a send from it is refused (`not_shared`), and the other side never sees it or its message. |
+| Delivery receipts | Asked for and answered end to end where both sides have them; never asked for where one side doesn't, and the message is still delivered. |
+| Extension envelopes | An `x:ix.note` from each side (when its release ships ext-ix): a receiver without the extension enabled shows the plain fallback and interprets nothing; one with it enabled renders it. |
+| Circle invite and join | A circle created on one side, invited to by user id, held and approved on the other, which then stands in it. |
+| Invite codes for several circles | One code for two circles: a client with them joins both; one before them joins the first and holds the second as a circle invite. |
+| Circle messages | A third user, on the second side's release, joins an open circle by its link. It and the circle's owner aren't friends; their circle-shared sessions see each other's statuses and exchange messages both ways. |
+| Offline queue | A message to a session seen recently but not live is queued at the relay, asks for no receipt, and is delivered when the session drains. |
+| No rejection | No side logged a rejected envelope, an unknown field, `malformed` or `unsupported-critical`. |
+
+A feature only one side has is checked for clean absence, never skipped silently: the line says which side lacked it.
+
+### Running it
 
 ```sh
 (cd packages/core && npm run build) && (cd packages/relay && npm run build)
-node scripts/compat/matrix.mjs                       # default ref: 70b86c7 (the initial public release)
-node scripts/compat/matrix.mjs --refs v0.2.0,v0.3.0  # once there are release tags: the previous two
+node scripts/compat/matrix.mjs                          # the previous two release tags
+node scripts/compat/matrix.mjs --npm-releases           # ... and each of them as npm installs it
+node scripts/compat/matrix.mjs --npm 0.1.0              # one published version only
+node scripts/compat/matrix.mjs --refs v0.2.0,v0.1.0     # named refs
+node scripts/compat/matrix.mjs --new-env P2P_DEVICE_INFO=1   # step 2 of a two-step rollout
 P2P_COMPAT=1 packages/p2p/node_modules/.bin/vitest run packages/p2p/src/__tests__/compat-matrix.test.ts
 ```
 
-The default ref is the initial public release (70b86c7) until releases are tagged. After that they are the previous two release tags (`P2P_COMPAT_REFS` or `--refs`). In CI, dispatch `ci` manually with `compat_matrix: true`. The release checklist ([docs/releasing.md](releasing.md)) requires a green matrix against the previous two releases.
+It takes about 30 seconds per baseline. In CI it runs on every pull request (`ci-public.yml`, the `compat` job, with `--npm-releases`), and on a dispatch unless `compat_matrix` is unticked (`compat_refs` and `compat_npm` pick other baselines). The release workflow runs it against the previous two releases, from git and npm, in a `compat` job of its own (its own runner and checkout, read-only, separate from the job that packs the tarballs); the publish job needs it, so a failure stops the release. The release checklist ([docs/releasing.md](releasing.md)) lists it too.

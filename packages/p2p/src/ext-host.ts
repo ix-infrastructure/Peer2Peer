@@ -27,7 +27,8 @@ import {
   type ExtStateValue,
   type P2PExtension,
 } from "./extensions.js";
-import { sessionWorkdir } from "./projects.js";
+import { ixAdvice } from "./ix-local.js";
+import { ceilingAudience, graphPinnedEnv, graphTarget, localGraphEndpoint, PERSON_SESSION, sessionCeiling, sessionDirs, sessionWorkdir } from "./projects.js";
 import { listPeers, sendExtension, sessionAudience, sessionRef } from "./sessions.js";
 import { sessKey, type EventRec, type XStateRec } from "./state.js";
 import { declaredState, expiresAt, keptCopy, liveStates, publishExtensionState } from "./xstate.js";
@@ -65,9 +66,18 @@ function toExtEvent(e: EventRec): ExtEvent {
 }
 
 export function extContext(app: App, ext: P2PExtension, io: Io, json: boolean, confirm: (q: string, yes?: boolean) => Promise<boolean>): ExtContext {
+  // Pinned to the local graph: no IX_* cloud setting of the caller's reaches an extension's `ix` (projects.ts).
+  const pinned = graphPinnedEnv(app.env, { kind: "local", endpoint: localGraphEndpoint(app.env, app.file), why: "" });
   return {
-    env: app.env,
+    env: pinned,
     cwd: extWorkdir(app.env),
+    graphTarget: async (o = {}) => {
+      const { dirs, over } = sessionDirs(app.env);
+      const paths = Array.isArray(o.paths) ? [...o.paths] : [];
+      const t = await graphTarget(app, { ...(typeof o.sid === "string" && o.sid !== "" ? { sid: o.sid } : {}), dirs, paths, over });
+      // From config.json only (the person's file), never the environment.
+      return t.kind === "local" && app.file.ixTrustRootListener === true ? { ...t, trustRootListener: true as const } : t;
+    },
     io: { err: (s) => io.err(s), ...(io.readStdin ? { readStdin: io.readStdin } : {}) },
     json,
     interactive: !json && io.prompt !== undefined,
@@ -129,6 +139,7 @@ export function extContext(app: App, ext: P2PExtension, io: Io, json: boolean, c
       });
     },
     audience: (sid) => sessionAudience(app, sid),
+    mayShareSessionContext: (ofSid, fromSid) => mayShareSessionContext(app, ofSid, fromSid),
     localMac: (data) => localMac(app, ext.ns, data),
     ownStatus: async (sid) => {
       const rec = (await app.state.get("peers"))?.[sessKey(app.userId, sid)];
@@ -138,6 +149,24 @@ export function extContext(app: App, ext: P2PExtension, io: Io, json: boolean, c
       return { ...(rec.status.repo ? { repo: rec.status.repo } : {}), files: rec.status.files ?? [], ...(d.caps ? { caps: d.caps } : {}), ...(d.agents ? { agents: d.agents } : {}) };
     },
   };
+}
+
+/**
+ * ExtContext.mayShareSessionContext: context recorded for `ofSid` may go out from `fromSid` only when
+ * they're the same session, or both ceilings are shared, everyone `fromSid` reaches is also reached
+ * by `ofSid`, and their graph targets are the same. Fails closed: anything private, unbound or unknown is no.
+ */
+export async function mayShareSessionContext(app: App, ofSid: string, fromSid: string): Promise<boolean> {
+  if (typeof ofSid !== "string" || typeof fromSid !== "string" || ofSid === "" || fromSid === "") return false;
+  if (ofSid === fromSid) return true;
+  if (ofSid === PERSON_SESSION || fromSid === PERSON_SESSION) return false;
+  const [of, from] = await Promise.all([sessionCeiling(app, ofSid), sessionCeiling(app, fromSid)]);
+  if (of.kind !== "shared" || from.kind !== "shared") return false;
+  const [ofAud, fromAud] = await Promise.all([ceilingAudience(app, of), ceilingAudience(app, from)]);
+  if (!ofAud || !fromAud) return false;
+  for (const u of fromAud) if (!ofAud.has(u)) return false;
+  const [a, b] = await Promise.all([graphTarget(app, { sid: ofSid }), graphTarget(app, { sid: fromSid })]);
+  return a.kind === b.kind && a.endpoint === b.endpoint && (a.kind !== "shared" || (b.kind === "shared" && a.circle === b.circle));
 }
 
 /** ExtContext.kv: <home>/ext/<ns>.json, written atomically, 0600. */
@@ -254,12 +283,15 @@ export function registerExtensionCommands(
           const loaded = reg.list().map((l) => ({ ns: l.ext.ns, name: l.ext.name, version: l.ext.version, from: l.from, commands: (l.ext.commands ?? []).map((c) => c.name) }));
           const { enabled, ignored } = enabledNamespaces(app.env, app.file);
           const missing = KNOWN_EXTENSIONS.filter((ns) => !reg.get(ns)).map(extensionPackageName);
+          // Ix is optional and recommended (never installed for the person): front ends read this to
+          // tell their agent it may suggest Ix once, and never install it itself.
+          const ix = ixAdvice(app.env, app.file);
           const human = [
             ...(loaded.length ? loaded.map((l) => `${l.name} ${l.version} (x:${l.ns}.*): ${l.from}`) : ["no extensions loaded"]),
             `enabled: ${enabled.length ? enabled.join(", ") : "none"}${app.env.P2P_EXTENSIONS !== undefined ? " (from P2P_EXTENSIONS)" : ""}`,
             ...(ignored.length ? [`ignored (not registered): ${ignored.join(", ")}`] : []),
           ].join("\n");
-          return { json: { extensions: loaded, enabled, missing, ...(ignored.length ? { ignored } : {}) }, human };
+          return { json: { extensions: loaded, enabled, missing, ...(ignored.length ? { ignored } : {}), ix }, human };
         },
         { requireIdentity: false },
       ),

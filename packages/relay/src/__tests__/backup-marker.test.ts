@@ -70,6 +70,26 @@ describe("a running backup isn't a checkpoint stall", () => {
     t.s.close();
   });
 
+  it("when the backup ends, the worker gets a full watchdog window from then, whenever the last excuse was", async () => {
+    // Every phase alignment of the backup's end against the 400 ms window: k checks of 100 ms.
+    for (let k = 26; k <= 30; k++) {
+      const t = await pinned(`full-${k}.db`);
+      writeFileSync(t.marker, JSON.stringify({ until: t.clock.now() + 600_000 }));
+      await t.run(k);
+      // The marker goes, but the snapshot is still held: a report computed before a backup
+      // releases it looks exactly like this. A full window (4 checks) passes without a restart...
+      rmSync(t.marker);
+      await t.run(4);
+      expect(t.warnings.filter((m) => /stalled/.test(m)), `k=${k}`).toEqual([]);
+      // ...and past it, a real stall is still caught.
+      await t.run(2);
+      expect(t.warnings.some((m) => /stalled/.test(m)), `k=${k}`).toBe(true);
+      t.reader.exec("COMMIT");
+      t.reader.close();
+      t.s.close();
+    }
+  }, 30_000);
+
   it("a marker past its own deadline is ignored", async () => {
     const t = await pinned("late.db");
     writeFileSync(t.marker, JSON.stringify({ until: t.clock.now() - 1 }));

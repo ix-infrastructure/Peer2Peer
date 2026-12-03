@@ -1,6 +1,6 @@
 {
   "name": "@peer2peer/codex-bridge",
-  "version": "0.1.0",
+  "version": "0.1.5",
   "description": "Peer2Peer for OpenAI Codex: an MCP server, Codex hooks and an installer over the `p2p` CLI",
   "keywords": [
     "peer2peer",
@@ -65,5 +65,8 @@
     "typescript": "^5.4.0",
     "typescript-eslint": "^8.71.1",
     "vitest": "^5.0.3"
+  },
+  "overrides": {
+    "minimatch": "^11.0.8"
   }
 }

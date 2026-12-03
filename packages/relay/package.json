@@ -1,6 +1,6 @@
 {
   "name": "@peer2peer/relay",
-  "version": "0.1.0",
+  "version": "0.1.5",
   "description": "Peer2Peer v3 open relay: dumb store-and-forward for end-to-end encrypted envelopes, identity documents and device-link mailboxes",
   "keywords": [
     "peer2peer",
@@ -58,6 +58,7 @@
     "test": "vitest run",
     "test:resilience": "vitest run --config resilience/vitest.config.ts",
     "test:fuzz": "vitest run --config resilience/vitest.fuzz.config.ts",
+    "bench:load": "node bench/load.mjs",
     "start": "node dist/bin.js",
     "prepublishOnly": "node -e \"console.error('Do not publish from this directory: publish the tarballs scripts/release-pack.mjs builds (see docs/releasing.md).');process.exit(1)\"",
     "install-scripts:checksums": "node ../../scripts/install-relay-checksums.mjs"
@@ -65,7 +66,7 @@
   "dependencies": {
     "@noble/curves": "2.4.0",
     "@peer2peer/core": "file:../core",
-    "ws": "8.22.0"
+    "ws": "8.23.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -78,5 +79,8 @@
     "typescript": "^5.4.0",
     "typescript-eslint": "^8.71.1",
     "vitest": "^5.0.3"
+  },
+  "overrides": {
+    "minimatch": "^11.0.8"
   }
 }

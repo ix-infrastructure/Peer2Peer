@@ -54,7 +54,7 @@
 //  - rotation can't recover a compromised owner's circles: those need a new
 //    circle (§3.3); this hands over only what the old key still controls.
 
-import { copyFile, mkdir, readFile, rename, rm, stat, writeFile, chmod } from "node:fs/promises";
+import { copyFile, lstat, mkdir, readFile, rename, rm, stat, writeFile, chmod } from "node:fs/promises";
 import { join } from "node:path";
 import {
   addIdentityVersion,
@@ -78,6 +78,8 @@ import {
   generateIdentityKey,
   IdentityChain,
   INVITE_MAX_TTL_SEC,
+  isCanonicalRelayUrl,
+  isDid,
   blockUser,
   createCap,
   jwsHash,
@@ -85,6 +87,7 @@ import {
   linkId,
   liveFriendshipsV3,
   loadCircle,
+  mergePrevTip,
   newLinkSecret,
   nextMembershipN,
   P2PError,
@@ -92,6 +95,7 @@ import {
   recordOwnLeave,
   rotationConflicts,
   rotationKey,
+  sanitizePeerText,
   sealLinkResponse,
   selectLinkRequest,
   storeOfferedCircle,
@@ -110,12 +114,15 @@ import {
 import { FileDocBackend } from "@peer2peer/core/v3/node";
 import { App, certDid, defaultLabel, newKeysDoc } from "./app.js";
 import { CliError } from "./errors.js";
-import { linkGet, linkPut, relayCode, sleep, type RelayConnection } from "./relay-client.js";
+import { rotationLockOf, withRotationLock } from "./rotation-lock.js";
+import { branchLine } from "./format.js";
+import { fetchTips, linkGet, linkPut, publishOver, relayCode, RelayConnection, sleep } from "./relay-client.js";
 import type { HeldItem, SelfDoc } from "./state.js";
 import { deliverCircle, memberCaps, ownerPublish, signOwnJoin } from "./circle-ops.js";
 import { accept, dropHeld, getHeld, hold, mintInvite, withHeldId } from "./social.js";
 import { exportAll, exportCircle, mergeRemovals, sendSync } from "./sync.js";
 import { linkJoin } from "./identity.js";
+import { renewPersonToken } from "./projects.js";
 import { makeEvent, receiving, type EventFrom, type NewEvent } from "./inbound.js";
 
 // ---------------------------------------------------------------------------
@@ -154,6 +161,14 @@ export interface RotationState {
   accepted?: boolean;
   /** Contesting a rotation this device didn't publish (§2.8: a conflict, so neither applies). */
   contest?: boolean;
+  /**
+   * #75: begun on this device's own branch of a fork that a version leaving this device out made
+   * (ownBranchTip): that tip, and the name and relays the final version takes (ownBranchFinalFields).
+   * The view's allowlist then leaves this device out, so, as contesting, its stored friendships count
+   * without verifying now. `others` (#91): the other branches that still list this device, when provenance
+   * picked this one among them (shown in the plan, so a wrong pick isn't silent).
+   */
+  ownBranch?: { tip: string; name: string; relays: string[]; others?: BranchSummary[] };
   keepKeyholders: boolean;
   devices: Record<string, RotationDeviceRec>;
   /** Excluded devices revoked on the old identity before any link code went out. */
@@ -181,6 +196,32 @@ export interface RotationState {
   archive?: string;
 }
 
+/** #75, #91: a branch of our forked identity as shown to the user: its tip, who published it since the fork, its relays. */
+export interface BranchSummary {
+  hash: string;
+  ver: number;
+  by: string[];
+  relays: string[];
+}
+
+/** Printable ASCII only, one to 2048 characters (a single anchored class: linear, no backtracking). */
+const PRINTABLE_ASCII = /^[\x21-\x7e]{1,2048}$/;
+
+/**
+ * #91: a branch summary for the plan and the `branch_ambiguous` error. Its relay URLs and device ids come from
+ * versions whoever holds the identity key may have signed. Core's parser only lets canonical relay URLs (§5.1:
+ * WHATWG-serialised, so percent-encoded, no userinfo, query or fragment) and device ids (`d_` + base32) into a
+ * verified version; they are checked again here before they are printed, and anything else is left out.
+ */
+export function branchSummary(hash: string, ver: number, by: readonly string[], relays: readonly string[]): BranchSummary {
+  return {
+    hash,
+    ver,
+    by: [...new Set(by.filter((d) => isDid(d)))],
+    relays: relays.filter((r) => typeof r === "string" && PRINTABLE_ASCII.test(r) && isCanonicalRelayUrl(r)),
+  };
+}
+
 const rotationDir = (home: string) => join(home, "rotation");
 const newHomeOf = (home: string) => join(rotationDir(home), "new");
 const followHomeOf = (home: string) => join(rotationDir(home), "follow");
@@ -205,6 +246,15 @@ async function dropState(home: string): Promise<void> {
 
 const after = (s: RotationState, step: RotationStep) => STEPS.indexOf(s.step) >= STEPS.indexOf(step);
 
+/** Whether `p` is a symbolic link (a missing path isn't). */
+async function isLink(p: string): Promise<boolean> {
+  try {
+    return (await lstat(p)).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 async function exists(p: string): Promise<boolean> {
   try {
     await stat(p);
@@ -227,6 +277,10 @@ async function appAt(app: App, home: string): Promise<App> {
  * `<home>/rotated/<tag>/`, `src`'s take their place.
  */
 async function moveHomes(home: string, src: string, tag: string): Promise<string> {
+  // Only folders a follow or rotation made: a link (to another home's state) is never moved into this one.
+  for (const p of [src, join(src, "cli"), join(src, "v3"), join(src, "cursors")]) {
+    if (await isLink(p)) throw new CliError("refused", `${p} is a symbolic link: nothing was moved into ${home}`);
+  }
   const archive = join(home, "rotated", tag);
   await mkdir(archive, { recursive: true, mode: 0o700 });
   const srcHasState = await exists(join(src, "cli"));
@@ -243,10 +297,22 @@ async function moveHomes(home: string, src: string, tag: string): Promise<string
 }
 
 /**
+ * After a swap: the home must now hold the identity the link joined. Anything else (files changed
+ * under the swap) keeps no person token and stops the command.
+ */
+export function assertAdopted(app: App, userId: string): void {
+  if (app.userId === userId) return;
+  app.front = false;
+  throw new CliError("wrong_identity", `after the move this home holds ${app.userId}, not ${userId}: it stopped here`);
+}
+
+/**
  * Makes `src` (a home holding the new identity) this home's identity, after
  * the old identity's work here has stopped (moveHomes).
  */
 export async function adoptHome(app: App, src: string, tag: string): Promise<string> {
+  // The identity swapped in is this command's own (the person's token was for the one it replaces).
+  app.identityMadeHere = true;
   // Nothing of the old identity may still be writing: an envelope handled mid-swap would take its
   // lock into the archive (or write the old identity's state into the new home).
   await app.close();
@@ -275,10 +341,10 @@ function certLabel(cert: string | undefined): string {
   }
 }
 
-/** Our own identity's chain, verified (or undefined). */
+/** Our own identity's chain, verified (or undefined); pending heads (and #92 left-out versions) never narrow our own view (#65 review M1). */
 async function ownChain(app: App): Promise<IdentityChain | undefined> {
   const stored = await app.store.getIdentity(app.userId);
-  return stored && stored.versions.length > 0 ? IdentityChain.fromStored(stored) : undefined;
+  return stored && stored.versions.length > 0 ? IdentityChain.fromStored({ ...stored, pendingHeads: [], leftOut: [] }) : undefined;
 }
 
 /**
@@ -299,13 +365,123 @@ async function preRotationHead(app: App): Promise<VerifiedIdentityDoc | undefine
   return undefined;
 }
 
+/**
+ * #75: our identity forked by a version that connects to our history but leaves this device out. A
+ * merge keeps only the intersection, so it would leave this device unlisted (it couldn't publish), and
+ * the relays already refuse it. Returns the plain tips (no rotation) and the candidates for this
+ * device's own branch: those that list it as a key holder. Undefined when our identity isn't forked
+ * that way: one plain tip, a fork that lists this device on every branch (publishNext merges it), or
+ * one that lists it on none (this device can't publish, and can't take this path either).
+ */
+async function ownBranchFork(app: App): Promise<{ chain: IdentityChain; plain: VerifiedIdentityDoc[]; candidates: VerifiedIdentityDoc[] } | undefined> {
+  const chain = await ownChain(app);
+  if (!chain) return undefined;
+  const plain = chain.tips().filter((t) => t.rotation === undefined);
+  const candidates = plain.filter((t) => t.devices.includes(app.did) && t.keyholders.includes(app.did));
+  if (plain.length < 2 || candidates.length === 0 || candidates.length === plain.length) return undefined;
+  return { chain, plain, candidates };
+}
+
+/**
+ * #75: which candidate (ownBranchFork) is this device's own branch, by provenance, never by `ver` or
+ * hash (whoever holds the identity key can pick those). A candidate is plausible when every version on
+ * it since the fork point (the versions not behind every plain tip) is in this device's publish log or
+ * was published `by` this device or a device that a version in its publish log lists. One candidate, or
+ * exactly one plausible: that one (#91: with the other candidates as `others`, warned about and shown in
+ * the plan: the owner's branch counts as implausible when a version on it comes from an owner device the
+ * publish log never lists, so a stolen device's branch could be the only plausible one). Otherwise the
+ * user chooses (`choice`, `--branch <hash>`), shown each branch's publishers and relays. Undefined when
+ * our identity isn't forked that way.
+ */
+async function ownBranchTip(app: App, choice?: string): Promise<{ tip: VerifiedIdentityDoc; others: BranchSummary[] } | undefined> {
+  const fork = await ownBranchFork(app);
+  if (!fork) {
+    if (choice !== undefined) throw new CliError("usage", "--branch: your identity isn't forked by a version that leaves this device out");
+    return undefined;
+  }
+  const { chain, plain, candidates } = fork;
+  if (choice !== undefined) {
+    const chosen = candidates.find((t) => t.hash === choice);
+    if (!chosen) throw new CliError("usage", `--branch ${choice}: not a branch of your identity that lists this device (${candidates.map((t) => t.hash).join(", ")})`);
+    return { tip: chosen, others: [] };
+  }
+  if (candidates.length === 1) return { tip: candidates[0], others: [] };
+  const log = new Set((await app.store.getPublishLog()).published);
+  // #91: every device any version in the publish log lists, including ones a later version revoked. That only
+  // ever makes more branches plausible, so it fails safe: more ambiguity (the user chooses), never a silent pick.
+  const trusted = new Set([app.did, ...[...log].flatMap((h) => chain.get(h)?.devices ?? [])]);
+  const behind = plain.map((t) => new Set(chain.ancestors(t.hash).map((v) => v.hash)));
+  const common = new Set([...behind[0]].filter((h) => behind.every((set) => set.has(h))));
+  const since = (t: VerifiedIdentityDoc) => chain.ancestors(t.hash).filter((v) => !common.has(v.hash));
+  const plausible = candidates.filter((t) => since(t).every((v) => log.has(v.hash) || trusted.has(v.by)));
+  const branches = candidates.map((t) => branchSummary(t.hash, t.ver, since(t).map((v) => v.by), t.relays));
+  if (plausible.length === 1) return { tip: plausible[0], others: branches.filter((b) => b.hash !== plausible[0].hash) };
+  throw new CliError(
+    "branch_ambiguous",
+    `your identity is forked by a version that leaves this device out, and more than one branch still lists it: ${branches
+      .map(branchLine)
+      .join("; ")}. Someone else holds your identity key. Check which branch is yours, then run \`p2p identity rotate --plan --branch <hash>\``,
+    { branches },
+  );
+}
+
+/** #91: the warning when provenance picked our own branch among others that still list this device. */
+function otherBranchesWarning(tip: string, others: readonly BranchSummary[]): string {
+  return `your identity is forked, and the plan builds on the branch ${tip} as yours (its versions come from your devices); other branches still list this device: ${others
+    .map(branchLine)
+    .join("; ")}. If ${tip} isn't yours, drop this plan (\`p2p identity rotate --cancel\`) and choose with \`p2p identity rotate --plan --branch <hash>\``;
+}
+
+/**
+ * #75: the name and relays our final version takes when built from our own branch: those of the newest
+ * version on it this device published, with the relays this device is configured with, never the tip's
+ * (newer versions on a branch can come from whoever holds the identity key, and could name relays that
+ * never serve the final version to friends). `extra`: relays the tip lists beyond those.
+ */
+function ownBranchFinalFields(app: App, chain: IdentityChain, tip: VerifiedIdentityDoc, log: ReadonlySet<string>): { name: string; relays: string[]; extra: string[] } {
+  const mine = chain
+    .ancestors(tip.hash)
+    .filter((v) => log.has(v.hash))
+    .pop();
+  const relays = [...new Set([...(mine?.relays ?? []), ...app.relays])];
+  return { name: mine?.name ?? app.self?.name ?? tip.name, relays, extra: tip.relays.filter((r) => !relays.includes(r)) };
+}
+
+/**
+ * #75, upgrades from 0.1.2: a failed edit there kept its merge (publishNext) without publishing it. A
+ * plain tip this device made that leaves it out hides our own branch, so a merge tip in our publish log
+ * that leaves this device out and that no relay serves is dropped from the store.
+ */
+async function dropUnheldOwnMerges(app: App): Promise<void> {
+  const chain = await ownChain(app);
+  if (!chain) return;
+  const log = new Set((await app.store.getPublishLog()).published);
+  const stale = chain.tips().filter((t) => t.merge !== undefined && t.rotation === undefined && log.has(t.hash) && !t.devices.includes(app.did));
+  if (stale.length === 0) return;
+  const view = await app.ownView();
+  const answers = await Promise.all(view.relays.slice(0, 5).map((r) => fetchTips(app.transport(r), app.userId, app.tun.connectTimeoutMs, app.progress).catch(() => [] as string[])));
+  const held = new Set(answers.flatMap((tips) => tips.map((j) => jwsHash(j))));
+  await dropVersions(
+    app,
+    stale.filter((t) => !held.has(t.hash)).map((t) => t.hash),
+  );
+}
+
+/** Removes versions of our own identity from the store (never published, or no relay took them). */
+async function dropVersions(app: App, hashes: readonly string[]): Promise<void> {
+  if (hashes.length === 0) return;
+  const drop = new Set(hashes);
+  await app.store.updateIdentity(app.userId, (cur) => (cur ? { next: { ...cur, versions: cur.versions.filter((v) => !drop.has(jwsHash(v))) }, result: undefined } : { result: undefined }));
+}
+
 /** Rotations our identity's held tips carry that this device didn't publish (its publish log). */
 async function foreignRotations(app: App): Promise<{ hash: string; rotation: VerifiedRotation }[]> {
   const chain = await ownChain(app);
   if (!chain) return [];
   const log = await app.store.getPublishLog();
   const out: { hash: string; rotation: VerifiedRotation }[] = [];
-  for (const t of chain.tips()) {
+  // Every held tip, a stray's too (#74): a rotation on any held branch is the owner's to know about.
+  for (const t of chain.allTips()) {
     if (t.rotation === undefined || log.published.includes(t.hash)) continue;
     try {
       const r = verifyRotationSignatures(t.rotation);
@@ -381,6 +557,8 @@ export interface RotateOptions {
   backupFileDefault?: boolean;
   /** A key holder contests a rotation it didn't publish: a competing one, so neither applies. */
   contest?: boolean;
+  /** #75: which branch is this device's own, when ownBranchTip can't tell (its jwsHash). */
+  branch?: string;
   /** Tests: stop after this step, as an interruption would. */
   stopAfter?: RotationStep;
 }
@@ -407,6 +585,10 @@ export interface RotationPlan {
   memberOf: number;
   contest: boolean;
   backup?: { file: string };
+  /** #75: the branch of a forked identity the plan builds on (its tip's jwsHash), when it is forked that way. */
+  branch?: string;
+  /** #91: the other branches that still list this device, when provenance picked `branch` among them. */
+  otherBranches?: BranchSummary[];
 }
 
 export interface RotateResult {
@@ -433,14 +615,15 @@ export interface RotateResult {
  * friendship whose our-side signature comes from this device or a device
  * that stays in the plan counts (a thief's device can plant friendships with
  * accomplices); rotating normally it must also verify now, while a contest
- * also takes stored ones the other rotation left unverifiable. Anything else
+ * (or a rotation from this device's own branch of a fork, #75) also takes
+ * stored ones that don't verify now. Anything else
  * is shown in the plan, invited only when the user opts in.
  */
 export function friendVerdict(st: RotationState, peer: string): { invite: boolean; why?: string } {
   const entries = st.friendSigners?.[peer] ?? [];
   // A follower that aborted (another device answered its code) is no more trusted than a dropped one.
   const trusted = (did: string) => did === st.selfDid || (st.devices[did] !== undefined && st.devices[did].status !== "excluded" && st.devices[did].status !== "aborted");
-  if (entries.some((e) => trusted(e.did) && (st.contest || e.live))) return { invite: true };
+  if (entries.some((e) => trusted(e.did) && (st.contest || st.ownBranch || e.live))) return { invite: true };
   const dropped = entries.map((e) => st.devices[e.did]).find((d) => d?.status === "excluded");
   const why = entries.some((e) => trusted(e.did))
     ? "the friendship doesn't verify now"
@@ -475,6 +658,8 @@ function planOf(st: RotationState): RotationPlan {
     friendsOptIn: optIn,
     contest: !!st.contest,
     ...(st.backupFile ? { backup: { file: st.backupFile } } : {}),
+    ...(st.ownBranch ? { branch: st.ownBranch.tip } : {}),
+    ...(st.ownBranch?.others?.length ? { otherBranches: st.ownBranch.others } : {}),
   };
 }
 
@@ -542,12 +727,17 @@ async function loadOrRecover(app: App, prior: RotationState | undefined, opts: R
  * fingerprint, the devices that would follow, and what moves.
  */
 export async function rotatePlan(app: App, opts: RotateOptions = {}): Promise<RotationPlan> {
+  return withRotationLock(app.home, () => rotatePlanLocked(app, opts));
+}
+
+async function rotatePlanLocked(app: App, opts: RotateOptions): Promise<RotationPlan> {
   const prior = await readRotationState(app.home);
   const recovered = await loadOrRecover(app, prior, opts);
   if (recovered) throw new CliError("rotation_in_progress", "a rotation was just finished here");
   if (prior && prior.step !== "done" && prior.step !== "created") {
     throw new CliError("rotation_in_progress", `a rotation to ${prior.to} is under way: finish it with \`p2p identity rotate --resume\``);
   }
+  if (prior && prior.step === "created") assertSameBranch(prior, opts);
   const st = prior && prior.step === "created" ? prior : await begin(app, opts);
   if (st === prior) applyExcludes(st, opts.exclude, opts.keep);
   await applyInvites(app, st, opts.invite);
@@ -555,8 +745,30 @@ export async function rotatePlan(app: App, opts: RotateOptions = {}): Promise<Ro
   return planWithAddress(app, st);
 }
 
+/**
+ * #91: a plan not yet accepted is reused by `--plan` and `--resume`, so a `--branch` naming another branch than the
+ * plan's own would be ignored: refused instead (drop the plan first).
+ */
+function assertSameBranch(st: RotationState, opts: RotateOptions): void {
+  if (opts.branch === undefined || opts.branch === st.ownBranch?.tip) return;
+  if (st.step !== "created" || st.accepted) {
+    throw new CliError("usage", `--branch ${opts.branch}: the rotation under way here ${st.ownBranch ? `builds on the branch ${st.ownBranch.tip}` : "isn't built on a branch of a forked identity"}, and can't change now`);
+  }
+  const how = `drop it first (\`p2p identity rotate --cancel\`), then \`p2p identity rotate --plan --branch ${opts.branch}\``;
+  throw new CliError(
+    "usage",
+    st.ownBranch
+      ? `--branch ${opts.branch}: the rotation plan here builds on the branch ${st.ownBranch.tip}. To choose another, ${how}`
+      : `--branch ${opts.branch}: the rotation plan here isn't built on a branch of a forked identity. To choose one, ${how}`,
+  );
+}
+
 /** `p2p identity rotate --cancel`: drops a rotation whose plan wasn't accepted (nothing was published). */
 export async function rotateCancel(app: App): Promise<{ cancelled: boolean; to?: string }> {
+  return withRotationLock(app.home, () => rotateCancelLocked(app));
+}
+
+async function rotateCancelLocked(app: App): Promise<{ cancelled: boolean; to?: string }> {
   const st = await readRotationState(app.home);
   if (!st || st.step === "done") return { cancelled: false };
   if (st.step !== "created" || st.accepted) throw new CliError("rotation_in_progress", "the rotation is already under way and can't be cancelled: finish it with `p2p identity rotate --resume`");
@@ -565,7 +777,17 @@ export async function rotateCancel(app: App): Promise<{ cancelled: boolean; to?:
   return { cancelled: true, to: st.to };
 }
 
+export { rotationLockOf };
+
+/**
+ * One `p2p identity rotate` run per home at a time (#91 review): `--plan`, `--cancel` and `--resend` too (#99), so a
+ * `--plan --exclude X` racing a `--resume --yes` run can't lose the exclusion. See withRotationLock.
+ */
 export async function rotate(app: App, opts: RotateOptions = {}): Promise<RotateResult> {
+  return withRotationLock(app.home, () => rotateLocked(app, opts));
+}
+
+async function rotateLocked(app: App, opts: RotateOptions): Promise<RotateResult> {
   const prior = await readRotationState(app.home);
   const recovered = await loadOrRecover(app, prior, opts);
   if (recovered) return recovered;
@@ -574,6 +796,10 @@ export async function rotate(app: App, opts: RotateOptions = {}): Promise<Rotate
   if (opts.resume) {
     if (!prior || prior.step === "done") throw new CliError("no_rotation", "there is no rotation in progress here to resume");
     st = prior;
+    assertSameBranch(st, opts);
+    // #91: `--resume --contest`: a rotation of this identity this device didn't publish came out while this one was
+    // under way (publishFinal points here): this one goes on as a competing one, so friends see a conflict.
+    if (opts.contest && !st.contest) await contestOnResume(app, st, opts);
   } else {
     if (prior && prior.step !== "done") throw new CliError("rotation_in_progress", `a rotation to ${prior.to} is in progress: finish it with \`p2p identity rotate --resume\``);
     st = await begin(app, opts);
@@ -673,9 +899,22 @@ async function begin(app: App, opts: RotateOptions): Promise<RotationState> {
     await app.connectAndDrain().catch((e) => app.io.err(`p2p: ${(e as Error).message}`));
     await app.refreshIdentity(app.userId, app.relays, { force: true, quiet: true });
   } else {
-    await app.connectAndDrain();
-    // Build on the relays' head: a stale view could miss a competing rotation or a new device.
-    await app.refreshIdentity(app.userId, app.relays, { force: true, strict: true });
+    await app.connectAndDrain().catch(async (e) => {
+      // #75: a key holder's version that connects to our history but leaves this device out makes the
+      // relays refuse it. Rotation is the remedy, built on this device's own branch (ownBranchTip).
+      if (!(e instanceof CliError) || e.code !== "device_revoked") throw e;
+      await app.refreshIdentity(app.userId, app.relays, { force: true, quiet: true });
+      await dropUnheldOwnMerges(app);
+      if (!(await ownBranchFork(app))) {
+        throw new CliError("device_revoked", "the relays refuse this device, and no branch of your identity that leaves another device of yours out lists it as a key holder: it can't rotate (it may have been revoked)");
+      }
+      app.io.err(`p2p: ${e.message}`);
+    });
+    // Build on the relays' head: a stale view could miss a competing rotation or a new device. #67: a listed
+    // relay serving versions that don't connect (a thief's, signed with the old identity key) is left out
+    // when the others confirm the head (App.ownStrictFallback): rotation is the remedy for exactly that.
+    await app.refreshIdentity(app.userId, app.relays, { force: true, strict: true, setAside: { unconnected: true } });
+    await dropUnheldOwnMerges(app);
   }
   const view = await app.ownView();
   const foreign = await foreignRotations(app);
@@ -691,14 +930,25 @@ async function begin(app: App, opts: RotateOptions): Promise<RotationState> {
     if (view.rotations.length > 0 && foreign.length === 0) throw new CliError("usage", "that rotation is this device's own: there is nothing to contest");
     const alerted = ((await app.state.get("rotationAlerts")) ?? []).length > 0;
     if (foreign.length === 0 && !alerted) throw new CliError("usage", "no rotation of your identity to contest: --contest answers one this device didn't publish");
-  } else if (!view.keyholders.includes(app.did)) {
+  }
+  // #75: forked by a version that leaves this device out, the plan lists from this device's own branch.
+  const picked = view.rotations.length > 0 ? undefined : await ownBranchTip(app, opts.branch);
+  const own = picked?.tip;
+  if (!opts.contest && !(own ?? view).keyholders.includes(app.did)) {
     throw new CliError("device_revoked", "this device is no longer a listed key holder of your identity");
   }
+  let ownBranch: RotationState["ownBranch"];
+  if (picked && own) {
+    const f = ownBranchFinalFields(app, (await ownChain(app))!, own, new Set((await app.store.getPublishLog()).published));
+    ownBranch = { tip: own.hash, name: f.name, relays: f.relays, ...(picked.others.length > 0 ? { others: picked.others } : {}) };
+    if (picked.others.length > 0) app.warn(otherBranchesWarning(own.hash, picked.others));
+    if (f.extra.length > 0) app.warn(`your own branch lists relays no version this device published added (${f.extra.join(", ")}): your old identity's final version leaves them out`);
+  }
   // What the plan lists from: the head, or (contesting) the version the other rotation replaced.
-  const base = view.rotations.length > 0 ? await preRotationHead(app) : view.head;
+  const base = view.rotations.length > 0 ? await preRotationHead(app) : (own ?? view.head);
   if (!base) throw new CliError("refresh_failed", "couldn't find your identity's last version before the rotation");
-  const baseDevices = view.rotations.length > 0 ? base.devices : view.devices;
-  const baseKeyholders = view.rotations.length > 0 ? base.keyholders : view.keyholders;
+  const baseDevices = view.rotations.length > 0 || own ? base.devices : view.devices;
+  const baseKeyholders = view.rotations.length > 0 || own ? base.keyholders : view.keyholders;
   const exclude = [...new Set(opts.exclude ?? [])];
   for (const d of exclude) if (!baseDevices.includes(d) || d === app.did) throw new CliError("usage", `--exclude ${d}: not one of your other devices`);
   const others = baseDevices.filter((d) => d !== app.did);
@@ -746,7 +996,11 @@ async function begin(app: App, opts: RotateOptions): Promise<RotationState> {
   await rm(home, { recursive: true, force: true });
   const napp = await appAt(app, home);
   const self: SelfDoc = { name: base.name, relays: [...base.relays], createdAt: Date.now() };
-  await napp.state.put("keys", newKeysDoc(newIk.userId, device, cert, newIk));
+  // The new identity's home gets its own person token (projects.ts renewPersonToken), before its keys;
+  // front ends read it again.
+  const nkeys = newKeysDoc(newIk.userId, device, cert, newIk);
+  renewPersonToken(home, nkeys.spk);
+  await napp.state.put("keys", nkeys);
   await napp.state.put("self", self);
   await napp.load(true);
   await addIdentityVersion(napp.store, doc);
@@ -762,6 +1016,7 @@ async function begin(app: App, opts: RotateOptions): Promise<RotationState> {
     step: "created",
     accepted: false,
     ...(opts.contest ? { contest: true } : {}),
+    ...(ownBranch ? { ownBranch } : {}),
     keepKeyholders: !!opts.keepKeyholders,
     devices: Object.fromEntries(
       others.map((d) => {
@@ -905,7 +1160,11 @@ async function revokeExcluded(app: App, st: RotationState): Promise<void> {
   if (excluded.length === 0) return;
   const view = await app.ownView();
   const listed = excluded.filter((d) => view.devices.includes(d));
-  if (listed.length > 0 && view.rotations.length === 0) {
+  if (listed.length > 0 && view.rotations.length === 0 && st.ownBranch) {
+    // #75: an edit would merge in the branch that leaves this device out, and can't be published. The
+    // devices only our branch lists are refused by the relays already; the final version revokes the rest.
+    app.warn(`couldn't revoke ${listed.join(", ")} on your old identity before the rotation (it is forked by a version that leaves this device out); the old identity's final version revokes every device`);
+  } else if (listed.length > 0 && view.rotations.length === 0) {
     try {
       await app.publishNext((p) => {
         p.devices = p.devices.filter((d) => !listed.includes(d));
@@ -1101,16 +1360,33 @@ async function social(app: App, napp: App, st: RotationState, newIk: IdentityKey
  * out, this one is its sibling: a fork that carries two rotations, which
  * friends see as a conflict. Contesting, a relay that already refuses this
  * device is tolerated (the friends' conflict comes from the invites anyway).
+ * When a version that connects to our history leaves this device out (#75),
+ * it is built from this device's own branch (finalOnOwnBranch).
  */
 async function publishFinal(app: App, st: RotationState): Promise<{ ver: number; ok: string[]; failed: { relay: string; code: string }[] }> {
   const ik = app.requireKeyholder("Publishing your old identity's final version");
   const contesting = st.contest || (await foreignRotations(app)).length > 0;
   await app.connect({ allowNone: true });
-  await app.refreshIdentity(app.userId, app.relays, contesting ? { force: true, quiet: true } : { force: true, strict: true });
+  // #67: as in begin, a relay serving versions that don't connect is left out when the others confirm the head.
+  await app.refreshIdentity(app.userId, app.relays, contesting ? { force: true, quiet: true } : { force: true, strict: true, setAside: { unconnected: true } });
   const chain = await ownChain(app);
   if (!chain) throw new CliError("no_identity", "this device holds no identity document for its user");
   const tips = chain.tips();
-  const mine = tips.find((t) => t.rotation !== undefined && rotationKey(t.rotation) === rotationKey(st.statement));
+  const mine = chain.allTips().find((t) => t.rotation !== undefined && rotationKey(t.rotation) === rotationKey(st.statement));
+  // #75: a fork made by a version that leaves this device out can't go through publishNext (its merge
+  // would leave this device unlisted, so it couldn't publish): see ownBranchTip and finalOnOwnBranch.
+  if (st.ownBranch && !contesting) {
+    try {
+      return await publishOwnBranchFinal(app, ik, st, st.ownBranch, mine);
+    } catch (e) {
+      // #91: a rotation someone else published meanwhile (the refresh just brought it in) makes the relays refuse
+      // ours however often it is rebuilt: say so, and point to the contest, never to another --resume.
+      if (!(e instanceof CliError)) throw e;
+      const foreign = await foreignRotations(app);
+      if (foreign.length === 0) throw e;
+      throw await rotatedMeanwhile(app, foreign, e);
+    }
+  }
   if (mine) {
     // Published by an interrupted run: make sure the relays have it.
     const r = await app.publishDoc(mine.jws, mine.relays);
@@ -1128,12 +1404,165 @@ async function publishFinal(app: App, st: RotationState): Promise<{ ver: number;
   const doc = createIdentityDoc(ik, { ver: base.ver + 1, prev: base.hash, name: base.name, relays: [...base.relays], devices: [], keyholders: [], by: app.did, rotation: st.statement });
   await addIdentityVersion(app.store, doc);
   await app.store.recordPublished({ hash: jwsHash(doc) });
-  const r = await app.publishDoc(doc, [...new Set([...base.relays, ...app.relays])]);
+  const targets = [...new Set([...base.relays, ...app.relays])];
+  const r = await app.publishDoc(doc, targets);
   if (r.ok.length === 0) {
     if (!contesting) throw new CliError("not_published", `no relay took your old identity's final version (${r.failed.map((f) => `${f.relay}: ${f.code}`).join(", ")}); run \`p2p identity rotate --resume\``);
     app.warn("no relay took your competing final version (they already refuse your old devices); your friends still see the conflict from your new identity's invites");
   }
   return { ver: base.ver + 1, ...r };
+}
+
+/**
+ * #91: `--resume --contest`. A plan not yet accepted was made without the contest's drops (begin: the device that
+ * signed the contested rotation, and every other key holder): refused, the user drops it and makes a contest's plan.
+ * Past acceptance, those devices are dropped if no link code went out yet (unless kept, `--keep`); after that,
+ * the ones that follow (or were sent a code) are named, so the user can revoke them on the new identity.
+ */
+async function contestOnResume(app: App, st: RotationState, opts: RotateOptions): Promise<void> {
+  const foreign = await foreignRotations(app);
+  if (foreign.length === 0) throw new CliError("usage", "no rotation of your identity to contest: --contest answers one this device didn't publish");
+  if (st.step === "created" && !st.accepted) {
+    throw new CliError(
+      "usage",
+      "this rotation plan was made before the rotation you want to contest, without dropping the devices that could have published it: drop it (`p2p identity rotate --cancel`), then contest with `p2p identity rotate --contest`",
+    );
+  }
+  const chain = await ownChain(app);
+  const signers = new Set(foreign.map((f) => chain?.get(f.hash)?.by).filter((d): d is string => d !== undefined && d !== app.did));
+  const whyOf = (did: string, d: RotationDeviceRec) =>
+    signers.has(did) ? "signed the rotation you are contesting" : d.keyholder ? "holds your identity key, so it could have published the rotation you are contesting" : undefined;
+  const suspects = Object.entries(st.devices).filter(([did, d]) => d.status !== "excluded" && d.status !== "aborted" && whyOf(did, d) !== undefined);
+  const named: string[] = [];
+  for (const [did, d] of suspects) {
+    if (!after(st, "devices") && d.status === "pending" && !(opts.keep ?? []).includes(did)) {
+      d.status = "excluded";
+      d.why = whyOf(did, d);
+    } else {
+      named.push(`${did}${d.label ? ` (${sanitizePeerText(d.label, 64)})` : ""}${d.newDid ? `, now ${d.newDid}` : ""}: ${whyOf(did, d)}`);
+    }
+  }
+  st.contest = true;
+  await saveState(app.home, st);
+  if (named.length > 0) {
+    app.warn(
+      `these devices of yours follow this rotation (or were sent its link code) and could have published the rotation you are contesting: ${named.join("; ")}. If one is lost or stolen, revoke it on your new identity (\`p2p devices revoke <did>\`)`,
+    );
+  }
+}
+
+/** #91: the error when a rotation this device didn't publish is out and the relays refuse our own final version. */
+async function rotatedMeanwhile(app: App, foreign: readonly { hash: string; rotation: VerifiedRotation }[], cause: CliError): Promise<CliError> {
+  const to = [...new Set(foreign.map((f) => f.rotation.to))];
+  const chain = await ownChain(app);
+  const by = [...new Set(foreign.map((f) => chain?.get(f.hash)?.by).filter((d): d is string => d !== undefined && isDid(d)))];
+  return new CliError(
+    "identity_rotated",
+    `no relay took your old identity's final version (${cause.message}): this identity was already rotated to ${to.join(" and ")}${by.length > 0 ? ` (signed by your device ${by.join(" and ")})` : ""}, and this device didn't publish that. If you didn't start it, someone holds your identity key: contest it with \`p2p identity rotate --resume --contest\` (your friends then see a conflict and apply neither)`,
+    { to, by },
+  );
+}
+
+/**
+ * #75: publishes the final version built from our own branch (finalOnOwnBranch), or the one an
+ * interrupted run built (`pinned`). A final version no relay took because the tips moved since (the
+ * other branch grew, so it's no longer on top of every tip) is never taken: it is discarded, with the
+ * merges built for it, and built again on the tips the relays hold now.
+ */
+async function publishOwnBranchFinal(
+  app: App,
+  ik: IdentityKey,
+  st: RotationState,
+  own: NonNullable<RotationState["ownBranch"]>,
+  pinned: VerifiedIdentityDoc | undefined,
+): Promise<{ ver: number; ok: string[]; failed: { relay: string; code: string }[] }> {
+  const targets = [...new Set([...own.relays, ...app.relays])];
+  let final = pinned ?? (await finalOnOwnBranch(app, ik, st, own));
+  let r = await publishFinalDoc(app, ik, final.jws, targets);
+  if (r.ok.length === 0 && r.failed.some((f) => f.code === "forbidden" || f.code === "identity-gap")) {
+    await discardOwnFinal(app, final);
+    await app.refreshIdentity(app.userId, app.relays, { force: true, quiet: true });
+    final = await finalOnOwnBranch(app, ik, st, own);
+    r = await publishFinalDoc(app, ik, final.jws, targets);
+  }
+  if (r.ok.length === 0) throw new CliError("not_published", `no relay took your old identity's final version (${r.failed.map((f) => `${f.relay}: ${f.code}`).join(", ")}); run \`p2p identity rotate --resume\``);
+  return { ver: final.ver, ...r };
+}
+
+/** Drops a final version no relay took, and the merges finalOnOwnBranch built under it (the relays serve any they took again). */
+async function discardOwnFinal(app: App, final: VerifiedIdentityDoc): Promise<void> {
+  const chain = await ownChain(app);
+  const log = new Set((await app.store.getPublishLog()).published);
+  const drop = [final.hash];
+  const stack = [final.prev, final.merge];
+  while (stack.length > 0) {
+    const h = stack.pop();
+    const v = h ? chain?.get(h) : undefined;
+    if (!v || v.merge === undefined || v.devices.length > 0 || v.keyholders.length > 0 || v.by !== app.did || !log.has(v.hash) || drop.includes(v.hash)) continue;
+    drop.push(v.hash);
+    stack.push(v.prev, v.merge);
+  }
+  await dropVersions(app, drop);
+}
+
+/**
+ * #75: the final version when someone holding the identity key forked our identity with a version that
+ * leaves this device out (ownBranchTip). The relays then refuse this device; a restricted connection
+ * (§2.7) takes only a version on top of every held tip, never a fork; and a rotation version can't be a
+ * merge (P3). So the tips are merged first, listing nobody (a merge may drop any device, §2.5), and the
+ * final version follows that merge. Name and relays are those begin took from our own branch
+ * (ownBranchFinalFields): nothing of the other branch carries over.
+ */
+async function finalOnOwnBranch(app: App, ik: IdentityKey, st: RotationState, own: NonNullable<RotationState["ownBranch"]>): Promise<VerifiedIdentityDoc> {
+  const plainTips = async () => ((await ownChain(app))?.tips() ?? []).filter((t) => t.rotation === undefined);
+  let tips = await plainTips();
+  for (let i = 0; tips.length > 1; i++) {
+    if (i >= 64) throw new CliError("internal", "couldn't merge the branches of your identity document");
+    const { prev, other } = mergePrevTip(tips[0], tips[1]);
+    const m = createIdentityDoc(ik, { ver: Math.max(prev.ver, other.ver) + 1, prev: prev.hash, merge: other.hash, name: own.name, relays: [...own.relays], devices: [], keyholders: [], by: app.did });
+    if ((await addIdentityVersion(app.store, m)).status === "gap") throw new CliError("internal", "the merge does not chain onto the held tips");
+    await app.store.recordPublished({ hash: jwsHash(m) });
+    tips = await plainTips();
+  }
+  const base = tips[0];
+  if (!base) throw new CliError("refresh_failed", "couldn't find your identity's last version before the rotation");
+  const doc = createIdentityDoc(ik, { ver: base.ver + 1, prev: base.hash, name: own.name, relays: [...own.relays], devices: [], keyholders: [], by: app.did, rotation: st.statement });
+  const added = await addIdentityVersion(app.store, doc);
+  if (added.status === "gap") throw new CliError("internal", "the final version does not chain onto the held tips");
+  await app.store.recordPublished({ hash: jwsHash(doc) });
+  return added.doc;
+}
+
+/**
+ * Publishes our identity's final version (the versions it needs back-filled). #75: a relay that refuses
+ * this device (left out of a forked identity's allowlist) gets it over a restricted connection (§2.7)
+ * with a throwaway device of the old identity: certified for an hour, listed nowhere, and only able to
+ * publish on top of every held tip.
+ */
+async function publishFinalDoc(app: App, ik: IdentityKey, doc: string, relays: readonly string[]): Promise<{ ok: string[]; failed: { relay: string; code: string }[] }> {
+  const r = await app.publishDoc(doc, relays);
+  const refused = r.failed.filter((f) => f.code === "auth_failed");
+  if (refused.length === 0) return r;
+  const prev = (await ownChain(app))?.get(jwsHash(doc))?.prev;
+  const history = prev ? await app.ownHistory(prev) : [];
+  const keys = generateDeviceKeysV3(ik.userId);
+  const cert = createDeviceCert(ik, { signingPublicKey: keys.signingPublicKey, agreementPublicKey: keys.agreementPublicKey, label: "rotation" }, { ttlSec: 3600 });
+  const ok = [...r.ok];
+  const failed = r.failed.filter((f) => f.code !== "auth_failed");
+  for (const { relay } of refused) {
+    const conn = new RelayConnection(relay, app.transport(relay), { auth: { cert, signingSecretKey: keys.signingSecretKey }, allowRestricted: true, timeoutMs: app.tun.connectTimeoutMs });
+    try {
+      await conn.open();
+      const code = await publishOver(conn, doc, history);
+      if (code === "ok") ok.push(relay);
+      else failed.push({ relay, code });
+    } catch (e) {
+      failed.push({ relay, code: (e as CliError).code ?? "network" });
+    } finally {
+      conn.close();
+    }
+  }
+  return { ok, failed };
 }
 
 /** Copies a circle's chain and statements from `src`'s store into `dst`'s (verified on the way in). */
@@ -1285,6 +1714,10 @@ export const RESEND_PER_HOUR = 50;
  * of what a relay advertises, in a rolling hour).
  */
 export async function rotateResend(app: App): Promise<{ sent: number; failed: string[]; remaining: number; throttled: boolean }> {
+  return withRotationLock(app.home, () => rotateResendLocked(app));
+}
+
+async function rotateResendLocked(app: App): Promise<{ sent: number; failed: string[]; remaining: number; throttled: boolean }> {
   await app.load(true);
   const st = await readRotationState(app.home);
   if (!st || st.step !== "done" || app.userId !== st.to) throw new CliError("no_rotation", "--resend is for a finished rotation, on the device that rotated");
@@ -2076,6 +2509,7 @@ export async function followHeld(app: App, idOrItem: string | HeldItem): Promise
     await writeFile(join(tmp, "linked.json"), JSON.stringify({ to: r.to, tag }), { mode: 0o600 });
     await adoptHome(app, tmp, tag);
     await reload(app);
+    assertAdopted(app, res.userId);
     app.io.err(`this device moved with your identity: it is now ${res.address} (${res.did})`);
     await app.state.addEvents([makeEvent(`rotated|${old}|${r.to}`, "p2p.contact", Date.now(), { from: { userId: r.to, did: res.did, address: res.address, self: true }, what: "rotated", old })]);
     return { ...res, from: old };
@@ -2109,6 +2543,10 @@ export async function recoverInterruptedFollow(home: string): Promise<boolean> {
     marker = JSON.parse(await readFile(join(tmp, "linked.json"), "utf8")) as { to?: string; tag?: string };
   } catch {
     return false;
+  }
+  // Only the folders a follow made here: a link (to another home's state) is never moved into this one.
+  for (const p of [rotationDir(home), tmp, join(tmp, "linked.json"), join(tmp, "cli"), join(tmp, "v3"), join(tmp, "cursors")]) {
+    if (await isLink(p)) return false;
   }
   if (!(await exists(join(tmp, "cli"))) && (await exists(join(home, "cli")))) {
     // The new identity is already in place (the swap finished but the marker stayed).
@@ -2162,6 +2600,7 @@ export async function relinkRotated(app: App, code: string, opts: { label?: stri
       await writeFile(join(tmp, "linked.json"), JSON.stringify({ to: res.userId, tag }), { mode: 0o600 });
       await adoptHome(app, tmp, tag);
       await reload(app);
+      assertAdopted(app, res.userId);
       return { ...res, from: old };
     },
   };

@@ -91,6 +91,8 @@ export type World = {
   notices: string[]
   toasts: string[]
   statuses: (string | undefined)[]
+  /** How many times the built-in /list-agents ran. */
+  listAgentsRuns: number
   localSends: string[]
   coreSends: string[]
   /** What core's SendMessage refused (a `to` with "@"). */
@@ -133,6 +135,8 @@ export const CODE = 'relay.example/K7QM-3XPD-9TWA-HF2N'
 export type WorldOptions = {
   /** The person token the mod's token script prints (none: an empty answer). */
   personToken?: string
+  /** The CLI refuses a P2P_PERSON_TOKEN other than `personToken` (person_token_stale), as after person.key was replaced. */
+  isTokenChecked?: boolean
   /** What `$.store` holds at the start (other sessions' board entries). */
   store?: Record<string, unknown>
   /** `p2p profile show <name>` answers, by name. */
@@ -156,6 +160,8 @@ export type WorldOptions = {
   gitBranches?: Record<string, string>
   /** What the mod's no-git repo probe (`node -e`) finds: the repo's root and branch (default: none). */
   repoProbe?: { root: string; branch?: string }
+  /** What the mod's marker probe (MARKER_PROBE) answers, or a function of the paths it was given; null: it fails (default: nothing exists, no marker). */
+  markerProbe?: { exists: string[]; markers: string[] } | ((paths: string[]) => { exists: string[]; markers: string[] }) | null
   /** What `status` answers as its `roster` (default: none). */
   statusRoster?: object
   /** Extra rows `p2p circle members` lists (besides Ana the owner and me). */
@@ -206,6 +212,7 @@ export function world(on: On, options: WorldOptions = {}): World {
     notices: [],
     toasts: [],
     statuses: [],
+    listAgentsRuns: 0,
     localSends: [],
     coreSends: [],
     trust: { users: [], circleMembers: [] },
@@ -267,6 +274,10 @@ export function world(on: On, options: WorldOptions = {}): World {
     return { value: { tool: `mcp__peer2peer__${e.name}` } }
   })
   on('command.run', { command: 'peers' }, () => ({ text: 'Local sessions: researcher [3fa9c1]' }))
+  on('command.run', { command: 'list-agents' }, () => {
+    w.listAgentsRuns++
+    return { text: 'Other Claude sessions (1):\n  researcher [3fa9c1]' }
+  })
   on('ui.status', (_$, e) => {
     w.statuses.push((e as { text?: string }).text)
 
@@ -321,6 +332,13 @@ export function world(on: On, options: WorldOptions = {}): World {
     }
     // The mod's person-token script (lib PERSON_TOKEN_SCRIPT): the token it would print.
     if (bin === 'node' && e.argv[1] === '-e' && String(e.argv.at(-1)).endsWith('person.key')) return ok(options.personToken ?? '')
+    // The mod's marker probe (lib MARKER_PROBE): what the test says exists and which markers it finds.
+    if (bin === 'node' && e.argv[1] === '-e' && String(e.argv[2]).includes("out.markers.push")) {
+      if (options.markerProbe === null) return ok('', 1, 'probe failed')
+      const m = typeof options.markerProbe === 'function' ? options.markerProbe(e.argv.slice(3).map(String)) : options.markerProbe
+
+      return ok(json(m ?? { exists: [], markers: [] }))
+    }
     if (bin === 'node' && e.argv[1] === '-e') return ok(json(options.repoProbe ?? {}))
     if (bin === 'node' && e.argv[1] === '--version') {
       if (options.nodeVersion === null) throw new Error('spawn node ENOENT')
@@ -332,6 +350,9 @@ export function world(on: On, options: WorldOptions = {}): World {
     if (bin === 'p2p' && e.argv[1] === '--help') return ok(options.isPathPeer2Peer === false ? 'usage: p2p <torrent>  (some other p2p tool)\n' : 'Usage: p2p [options] [command]\n\nPeer2Peer: an account-free network for AI agent sessions\n')
     if (bin === 'p2p' && e.argv[1] === '--version') return ok(`${options.pathVersion ?? '0.0.9'}\n`)
     if (options.isMissing) throw new Error('spawn p2p ENOENT')
+    // packages/p2p/src/cli.ts: a token that isn't the home's is refused before anything runs.
+    const given = e.init?.env?.P2P_PERSON_TOKEN
+    if (options.isTokenChecked && given && given !== (options.personToken ?? '')) return ok(json({ error: 'person_token_stale', reason: "P2P_PERSON_TOKEN isn't this device's person token" }), 1)
     const cmd = words(e.argv).join(' ')
     // `p2p join --preview` answers on its own key ('join-preview'), so a test can set the join's answer apart.
     if (cmd === 'join' && e.argv.includes('--preview')) {
@@ -528,3 +549,30 @@ export const message = (w: World, over: Record<string, unknown> = {}) => ({
 })
 
 export const lastStatus = (w: World) => [...ran(w, 'status')].reverse()[0]?.argv ?? []
+
+/**
+ * How a call's cost grows from input size n to 4n: about 4 when linear, about 16 when quadratic, against
+ * the same machine (a slow runner cancels out). The number of calls per timing is raised until n's
+ * timing is about 10 ms, so a timer tick can't hide the growth; each size is then the best of 7 runs.
+ * `totalMs`: how long one round at 4n took, for a loose absolute bound beside the ratio.
+ */
+export function growth(call: (n: number) => void, n: number): { ratio: number; totalMs: number } {
+  const time = (m: number, reps: number) => {
+    let best = Infinity
+    for (let k = 0; k < 7; k++) {
+      const t0 = performance.now()
+      for (let i = 0; i < reps; i++) call(m)
+      best = Math.min(best, performance.now() - t0)
+    }
+    return best
+  }
+  call(n) // warm up (JIT)
+  // Calibrated to about 10 ms; a re-timing a little under it (noise) is fine, but far under it means n
+  // can't be timed (the calls finish within a few timer ticks even repeated 4096 times).
+  let reps = 1
+  while (reps < 4096 && time(n, reps) < 10) reps *= 2
+  const small = time(n, reps)
+  if (small < 3) throw new Error(`growth: n=${n} is too small to time (${small.toFixed(2)} ms for ${reps} calls): use a larger n`)
+  const big = time(4 * n, reps)
+  return { ratio: big / small, totalMs: big / reps }
+}

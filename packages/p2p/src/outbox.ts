@@ -33,8 +33,9 @@
 
 import { createHash } from "node:crypto";
 import { CircleChain, decodeEnvelopeV3, liveFriendshipsV3, REPLAY_WINDOW } from "@peer2peer/core/v3";
-import { orderRelays, type App } from "./app.js";
+import { MAX_FALLBACK_CAPS, orderRelays, type App } from "./app.js";
 import { CliError } from "./errors.js";
+import type { SendTarget } from "./relay-client.js";
 import { makeEvent } from "./inbound.js";
 import { sessKey, type EventRec } from "./state.js";
 import { getSession, mayReach, rosterAudience } from "./sessions.js";
@@ -315,7 +316,7 @@ function roundView(app: App, to: string, views: RoundViews) {
  * held is past its freshness bound. The relays (P2) are those of their current document, then the
  * ones it was sealed for, each with a cap of this moment.
  */
-export async function stillAllowed(app: App, item: OutboxItem, views: RoundViews = new Map()): Promise<{ targets: { relay: string; cap?: string }[] } | "refused" | "later"> {
+export async function stillAllowed(app: App, item: OutboxItem, views: RoundViews = new Map()): Promise<{ targets: SendTarget[] } | "refused" | "later"> {
   const to = item.to;
   let relays: string[];
   if (to !== app.userId) {
@@ -346,8 +347,17 @@ export async function stillAllowed(app: App, item: OutboxItem, views: RoundViews
     if (!own.devices.includes(item.tdid)) return "refused";
     relays = orderRelays(own.head.relays, own.relays).slice(0, 3);
   }
-  const caps = await app.capsFor(to, item.kind);
+  // Every cap of this moment, each relay's best first and the others as fallbacks: a queued copy
+  // whose best cap was revoked meanwhile (a block and an unblock) still goes on a live one (#127).
+  const caps = await app.capChoicesFor(to, item.kind);
   const candidates = [...new Set([...relays, ...item.targets.map((t) => t.relay)])];
-  const targets = candidates.filter((r) => caps.has(r)).slice(0, 3).map((r) => ({ relay: r, cap: caps.get(r) }));
+  const targets = candidates
+    .filter((r) => (caps.get(r)?.length ?? 0) > 0)
+    .slice(0, 3)
+    .map((r) => {
+      const [cap, ...rest] = caps.get(r)!;
+      const fallback = rest.slice(0, MAX_FALLBACK_CAPS);
+      return { relay: r, cap, ...(fallback.length > 0 ? { fallback } : {}) };
+    });
   return targets.length > 0 ? { targets } : "refused";
 }

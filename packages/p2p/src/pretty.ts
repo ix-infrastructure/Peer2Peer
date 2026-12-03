@@ -14,7 +14,8 @@ import { COLOR, PLAIN, type Style } from "./prompt/picker.js";
 import { cell, clean, displayWidth } from "./tui/sanitize.js";
 import type { CircleSummary } from "./circle-ops.js";
 import type { CodeRow, InviteCodeResult } from "./codes.js";
-import type { DoctorResult } from "./doctor.js";
+import { shortCode } from "./format.js";
+import { DATA_FLOW_HEADING, type DoctorResult } from "./doctor.js";
 import type { PeerRow } from "./sessions.js";
 import type { FriendRow } from "./social.js";
 
@@ -181,7 +182,7 @@ export function prettyCodes(rows: CodeRow[], p: Pretty): string {
     table(
       ["CODE", "FOR", "JOINS", "STATUS"],
       rows.map((r) => [
-        t(r.status === "open" || r.status === "taken" ? r.code : r.code.replace(/[^/]*$/, (c) => `${c.slice(0, 4)}…`), 44, st.dim),
+        t((r.status === "open" || r.status === "taken") && !(r as { redacted?: boolean }).redacted ? r.code : shortCode(r.code), 44, st.dim),
         t(r.to ? clean(r.to.address) : (r.label ?? "anyone"), 28),
         t(r.circles.length ? r.circles.map((c) => clean(c.name)).join(", ") : "friend only", 32),
         status(r),
@@ -222,17 +223,23 @@ export function prettyInvite(r: InviteCodeResult, p: Pretty): string {
   ].join("\n");
 }
 
+/** A "Where your data goes" row is cut only past this many columns (a graph row: name, endpoint, reason, note). */
+export const DATA_FLOW_WIDTH = 2000;
+
 export function prettyDoctor(r: DoctorResult, plain: string, p: Pretty): string {
   const st = styleOf(p);
+  let flow = false;
   return plain
     .split("\n")
     .map((l, i) => {
-      const s = cell(l, 400);
-      if (i === 0) return st.bold(s);
+      // "Where your data goes" rows (a graph target with its reason) can be long: wider, not cut short.
+      if (l.startsWith(DATA_FLOW_HEADING)) flow = true;
+      const s = cell(l, flow ? DATA_FLOW_WIDTH : 400);
+      if (i === 0 || s.startsWith(DATA_FLOW_HEADING)) return st.bold(s);
       if (s.startsWith("✓")) return st.green("✓") + s.slice(1);
       if (s.startsWith("✗")) return st.red("✗") + s.slice(1);
       if (s.startsWith("?")) return st.yellow("?") + s.slice(1);
-      if (/^\s+(fix|to tell):/.test(s)) return st.dim(s);
+      if (/^\s+(fix|to tell|see):/.test(s)) return st.dim(s);
       return s;
     })
     .join("\n")

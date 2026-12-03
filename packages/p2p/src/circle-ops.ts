@@ -818,7 +818,8 @@ export async function joinCircle(app: App, input: JoinInput, opts: { waitSec?: n
   const exp = await exportCircle(app, cid);
   if (exp) await sendSync(app, { circles: [exp] });
   if (!delivered.some((d) => d.relays.length > 0) && targets.length > 0) {
-    throw new CliError("undelivered", "joined locally, but the join was delivered via 0 relays: the owner doesn't know yet", { cid });
+    const codes = [...new Set(delivered.flatMap((d) => (d.errors ?? []).map((e) => e.code)))];
+    throw new CliError("undelivered", `joined locally, but the join was delivered via 0 relays${codes.length ? ` (${codes.join(", ")})` : ""}: the owner doesn't know yet`, { cid });
   }
   return {
     ...base,

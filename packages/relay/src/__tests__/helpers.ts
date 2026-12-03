@@ -311,11 +311,19 @@ export class TestClient {
     const ws = new WebSocket(url, { headers });
     const c = new TestClient(ws);
     const hello = c.next((f) => f.t === "hello");
-    await new Promise<void>((resolve, reject) => {
-      ws.once("open", () => resolve());
-      ws.once("error", reject);
-      ws.once("unexpected-response", (_req, res) => reject(new Error(`HTTP ${res.statusCode}`)));
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", () => resolve());
+        ws.once("error", reject);
+        ws.once("unexpected-response", (_req, res) => reject(new Error(`HTTP ${res.statusCode}`)));
+      });
+    } catch (e) {
+      // A refused connect (tests expect `HTTP 503` and the like) must not leave the hello waiter's
+      // timer behind: it would reject 2 s later, unobserved, in whatever test runs then (#147).
+      hello.catch(() => {});
+      for (const w of c.waiters.splice(0)) w.reject(new Error("connection refused"));
+      throw e;
+    }
     c.hello = await hello;
     return c;
   }

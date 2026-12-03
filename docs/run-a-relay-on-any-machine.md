@@ -22,6 +22,8 @@ Anything with 1 GB of RAM or more, a 64-bit x86 or ARM CPU, and either Docker 20
 
 ## Quick install
 
+These scripts install a relay. To install the client (the `p2p` command) instead: `curl -fsSL https://ix-infra.com/p2p/install.sh | sh`, or on Windows `irm https://ix-infra.com/p2p/install.ps1 | iex` ([getting started](getting-started.md#3-install)).
+
 The install scripts detect what the machine has and set the relay up the way this guide describes: Docker if it's new enough, otherwise Node 22 as a system service, otherwise a list of what's missing. Both listen on localhost only and finish by printing the URL to give your team. Read the [script itself](../scripts/install-relay.sh) before running it; `--dry-run` / `-DryRun` prints the plan without changing anything.
 
 **From a checkout** (works today; the scripts build from the current directory only when it is a git checkout of this repository, or from the folder you name in `P2P_SOURCE_DIR`):
@@ -145,6 +147,7 @@ docker run -d --name p2p-relay --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   --mount type=bind,source=/srv/p2p-relay/data,target=/data \
   --memory 768m --memory-swap 768m --pids-limit 128 \
+  --sysctl net.ipv4.tcp_rmem="4096 16384 32768" \
   --read-only --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges \
   --log-opt max-size=10m --log-opt max-file=3 \
   peer2peer/relay:local
@@ -154,6 +157,7 @@ curl -fsS http://127.0.0.1:8080/healthz && echo
 
 - `-p 127.0.0.1:8080:8080` publishes the relay on loopback only: the tunnel or proxy is the only way in, which is what makes `TRUST_PROXY=1` safe.
 - `--memory-swap` equal to `--memory` keeps it out of swap. If `docker info` warns that the kernel has no swap limit support, Docker ignores that flag; the memory limit still applies.
+- `--sysctl net.ipv4.tcp_rmem=...` keeps the kernel's receive buffers for the relay's connections small. They count toward the memory limit, and a flood of large frames can otherwise fill it ([run-a-relay.md](run-a-relay.md#choosing-limits), "Inbound buffer budget"). The relay only talks to the tunnel or proxy on the same machine, so this costs no throughput. It needs Linux 4.15 or later; on an older kernel the container won't start with it, so leave it out.
 - Without Docker, the same settings work as environment variables for `node packages/relay/dist/bin.js` ([Run it](run-a-relay.md#run-it)).
 
 ## The `small` preset

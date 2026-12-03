@@ -6,7 +6,7 @@ memory and disk stay bounded, the event loop stays responsive, and honest
 users are unaffected.
 
 ```sh
-npm run test:resilience   # 30 tests, about 72 s (Mac and Linux/Node 22)
+npm run test:resilience   # 32 tests, about 75 s (Mac and Linux/Node 22)
 npm run test:fuzz         # 4 tests (fast-check), about 6 s
 ```
 
@@ -74,6 +74,7 @@ assertions on top.
 | 10 | `10-restart` | `storeMaxBytes=128 KiB`, `maxConnectionsPerIp(v4)=6` | SIGKILL mid-flood, then a restart on the same database: `PRAGMA integrity_check` is ok and the `totals` table matches the envelopes. All 12 parked messages and exactly the 5 un-acked live messages are redelivered, and the 5 acked ones are not. After the restart, the per-IP cap and the store quota still hold. Restart takes about 70–90 ms. When the attacker floods again after the restart, all 12 parked canary messages survive (was F-6); when only honest traffic pushes the store over quota after the restart, the attacker's pre-crash data goes first; and a flood spread over 30 addresses, each under the eviction floor, evicts its own groups before a small honest parked group. |
 | 11 | `11-sweep` | `SWEEP_INTERVAL_SEC=1`, 120k small envelopes | Sweeps every second while 40k rows expire without a stall: p99 < 100 ms, max < 250 ms, canary healthy; and the strict variant, p99 < 50 ms and max < 100 ms (was F-4). |
 | 12 | `12-shared-ipv4` | production defaults | 40, 80 and 300 honest users behind one IPv4 address, each sending one `status` per relay-minute to 10 peers: none refused, every send `sent` (was F-5 past 50 users). |
+| 13 | `13-inbound-budget` | `inboundBufferBytes=1 MiB` | 24 connections from 4 addresses each send the first 60 KiB of a 90 KiB frame (1.5 MB: past the budget, under the 2 MiB ceiling, where nothing is ever closed, so the test doesn't depend on timing). Every one of those bytes is counted, connections are paused past the budget, and nothing more is read for them meanwhile; honest 1 KB sends from another address still get `sent`, and an honest ~60 KB send waits for its turn. When the attackers finish their frames, each is handled (`bad-request`) on a connection that stays open, the honest large send gets `sent`, and the held-bytes count returns to exactly 0 with nothing queued and no frame-accounting desyncs. Asserts bytes and state only, not timings. A second test puts 300 IPv6 /64s, each with a connection holding part of a frame it never finishes (past the 2 MiB ceiling), in front of an honest ~60 KB send: it gets `sent` on a connection that stays open (in about 17 ms; asserted < 10 s), stallers that read nothing for 10 s are closed until the total is back under the ceiling, and the canary loses nothing. |
 
 ### Input validation (`fuzz/`, fast-check)
 

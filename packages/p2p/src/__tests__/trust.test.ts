@@ -115,3 +115,44 @@ describe("p2p trust", () => {
     await ann.ok(["receipts", "on"]);
   }, 90_000);
 });
+
+// #127: after a block and an unblock, the joiner still holds the owner's friend cap, revoked at the
+// relay (an unblock issues no new one), next to the owner's co-member join cap. Which one goes first
+// is only their expiry: the friend cap wins when it was issued last (here, a friendship newer than the
+// circle; in the suite above, a cap issued in the same second). The join must still reach the owner.
+describe("a join after a block and an unblock (#127)", () => {
+  const R2 = "wss://relay-trust-127.test/v3";
+  let relay2: TestRelay;
+  let own: User;
+  let joiner: User;
+
+  beforeAll(async () => {
+    relay2 = await startRelay(R2);
+    const t = { [R2]: `ws://127.0.0.1:${relay2.port}/v3` };
+    own = new User("own", t);
+    joiner = new User("joiner", t);
+    for (const u of [own, joiner]) ids[u.name] = (await u.ok(["init", "--name", u.name, "--relay", R2, "--yes"])).userId;
+  }, 90_000);
+
+  afterAll(async () => {
+    await relay2?.close();
+    for (const u of [own, joiner]) u?.cleanup();
+  });
+
+  it("goes on the co-member cap when the friend cap it would pick first was revoked", async () => {
+    const cid = (await own.ok(["circle", "create", "older"])).cid as string;
+    // Caps expire on whole seconds: the friend cap must come out strictly newer than the join cap.
+    await new Promise((r) => setTimeout(r, 1_100));
+    const code = (await own.ok(["invite"])).code as string;
+    await joiner.ok(["join", "--confirmed", code]);
+    await own.ok(["friends"]);
+    expect(await own.ok(["block", ids.joiner])).toMatchObject({ revoked: 1 });
+    await own.ok(["unblock", ids.joiner]);
+    await own.ok(["circle", "invite", cid, ids.joiner]);
+    const held = (await joiner.ok(["held"])).held.filter((h: { type: string }) => h.type === "circle-invite");
+    expect(await joiner.ok(["held", "approve", held[0].id, "--wait", "3"])).toMatchObject({ status: "joined" });
+    // The owner got the join: its view holds the joiner's join statement.
+    const rows = (await own.ok(["circle", "members", cid])).members;
+    expect(rows.find((m: { userId: string }) => m.userId === ids.joiner)).toMatchObject({ statement: "join" });
+  }, 90_000);
+});

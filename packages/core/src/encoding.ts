@@ -7,10 +7,13 @@
 
 import { fail } from "./errors.js";
 
-const B64U_RE = /^[A-Za-z0-9_-]*$/;
-
 const B64U_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-const B64U_INDEX = new Map([...B64U_ALPHABET].map((c, i) => [c, i]));
+/** Value of each ASCII code unit in the alphabet, -1 for any other. */
+const B64U_VALUE = (() => {
+  const t = new Int8Array(128).fill(-1);
+  for (let i = 0; i < 64; i++) t[B64U_ALPHABET.charCodeAt(i)] = i;
+  return t;
+})();
 
 export function b64uEncode(bytes: Uint8Array): string {
   let out = "";
@@ -30,14 +33,23 @@ export function b64uEncode(bytes: Uint8Array): string {
   return out;
 }
 
+/**
+ * Strict: only the 64 alphabet characters, no padding, no length ≡ 1 (mod 4),
+ * and zero trailing bits. One table lookup per code unit (relays decode every
+ * envelope, up to 64 KiB, on the send path: docs/relay-capacity.md).
+ */
 export function b64uDecode(s: string, expectedLength?: number): Uint8Array {
-  if (typeof s !== "string" || !B64U_RE.test(s) || s.length % 4 === 1) fail("malformed", "invalid base64url");
-  const out = new Uint8Array(Math.floor((s.length * 3) / 4));
+  if (typeof s !== "string" || s.length % 4 === 1) fail("malformed", "invalid base64url");
+  const n = s.length;
+  const out = new Uint8Array(Math.floor((n * 3) / 4));
   let acc = 0;
   let bits = 0;
   let o = 0;
-  for (const c of s) {
-    acc = (acc << 6) | B64U_INDEX.get(c)!;
+  for (let i = 0; i < n; i++) {
+    const c = s.charCodeAt(i);
+    const v = c < 128 ? B64U_VALUE[c] : -1;
+    if (v < 0) fail("malformed", "invalid base64url");
+    acc = (acc << 6) | v;
     bits += 6;
     if (bits >= 8) {
       bits -= 8;
