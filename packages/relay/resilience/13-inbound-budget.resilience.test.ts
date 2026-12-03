@@ -14,7 +14,7 @@ import { RelayProcess, type DebugStats } from "./harness/relay-process.js";
 const KiB = 1024;
 const BUDGET = 1024 * KiB;
 const ATTACK_IPS = ["198.51.100.130", "198.51.100.131", "198.51.100.132", "198.51.100.133"];
-const PER_IP = 12;
+const PER_IP = 6;
 const STALL_BUCKETS = 300;
 /** Each attacker's frame: 90 KiB of payload, of which it sends the first 60 KiB, then waits. */
 const PAYLOAD = 90 * KiB;
@@ -75,13 +75,16 @@ describe("13. global inbound buffer budget", () => {
     const hsc = await authedFrom(relay, hs, "203.0.113.41");
     clients.push(hrc, hsc);
 
-    // 48 connections from 4 addresses, each sending the first 60 KiB of a 90 KiB frame.
+    // 24 connections from 4 addresses, each sending the first 60 KiB of a 90 KiB frame.
     const attackers: TestClient[] = [];
     for (const ip of ATTACK_IPS) for (let i = 0; i < PER_IP; i++) attackers.push(await connectFrom(relay, ip));
     clients.push(...attackers);
     for (const a of attackers) rawSocket(a).write(Buffer.concat([header(PAYLOAD), Buffer.alloc(FIRST, 0x78)]));
     const sent = attackers.length * (HEADER + FIRST);
-    expect(sent).toBeGreaterThan(2 * BUDGET);
+    // Past the budget, under the ceiling (twice it): connections are paused and take
+    // turns, and nothing is ever closed, so how long this test takes doesn't matter.
+    expect(sent).toBeGreaterThan(BUDGET);
+    expect(sent + 96 * KiB).toBeLessThan(2 * BUDGET);
 
     // The budget is reached and the rest wait, paused.
     const held = await until((s) => (s.inbound?.heldBytes ?? 0) > BUDGET && (s.inbound?.parked ?? 0) > 0, "the budget to fill");
@@ -150,7 +153,7 @@ describe("13. global inbound buffer budget", () => {
     for (let i = 0; i < STALL_BUCKETS; i++) stallers.push(await connectFrom(relay, `2001:db8:${(i + 1).toString(16)}::1`));
     clients.push(...stallers);
     for (const a of stallers) rawSocket(a).write(Buffer.concat([header(PAYLOAD), Buffer.alloc(40 * KiB, 0x78)]));
-    await until((s) => (s.inbound?.parked ?? 0) + (s.inbound?.cooling ?? 0) > STALL_BUCKETS / 2, "the stallers to be paused");
+    await until((s) => (s.inbound?.parked ?? 0) > STALL_BUCKETS / 2, "the stallers to be paused");
 
     // An honest ~60 KB envelope gets through, on a connection that stays open.
     const t0 = performance.now();
@@ -160,9 +163,9 @@ describe("13. global inbound buffer budget", () => {
     await hrc.next((f) => f.t === "env", 30_000);
     expect(hsc.ws.readyState).toBe(hsc.ws.OPEN);
 
-    // Stallers are closed after a few stalled turns until the total is back under the budget
-    // (below it, nobody is paused, and a partial frame is just a slow client).
-    const end = await until((s) => (s.inbound?.heldBytes ?? Infinity) <= BUDGET && (s.inbound?.kills ?? 0) > 0, "the stallers to be closed");
+    // Past the ceiling, a staller that has read nothing for 10 s over two turns is closed, until
+    // the total is back under the ceiling (below it, nothing is closed: a partial frame is a slow client).
+    const end = await until((s) => (s.inbound?.heldBytes ?? Infinity) <= 2 * BUDGET && (s.inbound?.kills ?? 0) > 0, "the stallers to be closed");
     expect(end.inbound!.desyncs).toBe(0);
     const c = await canary.stop();
     report({ test: "13b stalling buckets", limits, stallBuckets: STALL_BUCKETS, honestLargeWaitMs: Math.round(waitedMs), inbound: end.inbound, canary: c });

@@ -26,7 +26,7 @@ export interface DebugStats {
   links: { open: number; reservedBytes: number };
   storedBytes: number;
   /** #138: bytes read from clients and not yet handled, and the connections paused for them. */
-  inbound?: { heldBytes: number; budgetBytes: number; ceilingBytes: number; parked: number; draining: number; cooling: number; stalls: number; kills: number; pauses: number; desyncs: number };
+  inbound?: { heldBytes: number; budgetBytes: number; ceilingBytes: number; parked: number; draining: number; penalized: number; stalls: number; kills: number; pauses: number; desyncs: number };
   store?: { envelopes: number; envelopeBytes: number; devices: number; identityDocs: number };
 }
 

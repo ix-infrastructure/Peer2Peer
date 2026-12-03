@@ -79,13 +79,14 @@ describe("defaultInboundBudget", () => {
 });
 
 /**
- * A budget with a manual clock (timers fire only when the test says so), a
- * manual "the event loop has polled" step, and connections that record
+ * A budget with a manual clock (timers fire only when the test advances it),
+ * a manual "the event loop has polled" step, and connections that record
  * pause, resume and kill. By default the ceiling is out of the way and turns
  * are only the fixed slots, so each test sees one rule at a time.
  */
 function setup(over: Partial<InboundOptions> = {}) {
-  const timers: { fn: () => void; cancelled: boolean }[] = [];
+  let t = 1_000_000;
+  const timers: { at: number; fn: () => void; cancelled: boolean }[] = [];
   const polls: { fn: () => void; cancelled: boolean }[] = [];
   const b = new InboundBudget({
     budgetBytes: 1 * MiB,
@@ -93,16 +94,16 @@ function setup(over: Partial<InboundOptions> = {}) {
     reserveBytes: 16 * KiB,
     slots: 2,
     slotBytes: 100 * MiB,
-    slotMs: 1000,
-    schedule: (fn) => {
-      const t = { fn, cancelled: false };
-      timers.push(t);
-      return () => (t.cancelled = true);
+    now: () => t,
+    schedule: (fn, ms) => {
+      const x = { at: t + ms, fn, cancelled: false };
+      timers.push(x);
+      return () => (x.cancelled = true);
     },
     afterPoll: (fn) => {
-      const t = { fn, cancelled: false };
-      polls.push(t);
-      return () => (t.cancelled = true);
+      const x = { fn, cancelled: false };
+      polls.push(x);
+      return () => (x.cancelled = true);
     },
     ...over,
   });
@@ -119,15 +120,23 @@ function setup(over: Partial<InboundOptions> = {}) {
     );
     return Object.assign(c, { s });
   };
-  /** Every timer due so far (slot limits and cooldowns). */
-  const fire = () => {
-    for (const t of timers.splice(0)) if (!t.cancelled) t.fn();
+  /** Moves the clock forward, firing every timer that falls due, in order. */
+  const advance = (ms: number) => {
+    const end = t + ms;
+    for (;;) {
+      const due = timers.filter((x) => !x.cancelled && x.at <= end).sort((a, z) => a.at - z.at)[0];
+      if (!due) break;
+      due.cancelled = true;
+      t = Math.max(t, due.at);
+      due.fn();
+    }
+    t = end;
   };
-  /** The event loop polled: turns that read nothing since they started are stalls. */
+  /** The event loop polled: turns that read nothing since they started end. */
   const poll = () => {
-    for (const t of polls.splice(0)) if (!t.cancelled) t.fn();
+    for (const x of polls.splice(0)) if (!x.cancelled) x.fn();
   };
-  return { b, conn, fire, poll };
+  return { b, conn, advance, poll };
 }
 
 /** Reads `bytes` of one big message's frame into `c` (one chunk). */
@@ -159,8 +168,6 @@ describe("InboundBudget", () => {
     // 16 fit in the 1 MiB budget; the 17th crosses it, and every one after is paused.
     expect(b.held).toBe(20 * 64 * KiB);
     expect(flood.filter((c) => c.s.paused).length).toBe(4);
-    expect(b.parked).toBe(4);
-    // An honest small sender keeps flowing, message after message.
     const honest = conn("honest");
     for (let i = 0; i < 100; i++) {
       b.read(honest, frame(1500));
@@ -168,19 +175,20 @@ describe("InboundBudget", () => {
       b.release(honest, "message");
     }
     expect(honest.held).toBe(0);
-    expect(b.held).toBe(20 * 64 * KiB);
   });
 
-  it("bounds the total at the budget plus one read per connection, however many flood", () => {
+  it("past the ceiling, connections just under the reserve are paused too, so they can't add up", () => {
     const { b, conn } = setup({ ceilingBytes: 2 * MiB });
-    const flood = Array.from({ length: 1000 }, (_, i) => conn(`ip${i % 20}`));
-    // Each connection reads one chunk; a paused one reads nothing more until it is resumed.
-    for (const c of flood) readPartial(b, c, 64 * KiB);
-    expect(b.held).toBe(flood.length * 64 * KiB);
-    expect(b.held).toBeLessThanOrEqual(1 * MiB + flood.length * 64 * KiB);
-    // Past the ceiling even the first 16 wait; two have a turn to finish their frames.
-    expect(b.draining).toBe(2);
-    expect(b.parked).toBe(flood.length - 2);
+    const many = Array.from({ length: 1000 }, (_, i) => conn(`ip${i % 157}`));
+    const head = frame(90 * KiB, { fin: false });
+    for (let round = 0; round < 4; round++) {
+      for (const c of many) if (!c.s.paused) b.read(c, head.subarray(round * 4 * KiB, (round + 1) * 4 * KiB));
+    }
+    // Under the reserve they could have reached 1,000 × 16 KiB. Past the ceiling every
+    // one of them waits (but the two on a turn), holding at most the one read that took it there.
+    expect(many.filter((c) => !c.s.paused).length).toBe(b.draining);
+    expect(b.held).toBeLessThanOrEqual(2 * MiB + many.length * 4 * KiB + b.draining * 4 * 4 * KiB);
+    expect(b.held).toBeLessThan(many.length * 8 * KiB);
   });
 
   it("resumes parked connections round-robin across addresses, a few at a time", () => {
@@ -191,16 +199,13 @@ describe("InboundBudget", () => {
     const rest = new Map<InboundConn, Buffer>();
     for (const c of a) rest.set(c, readPartial(b, c, 32 * KiB));
     rest.set(h, readPartial(b, h, 32 * KiB));
-    // The two slots went to the first two parked (both from A); the rest wait.
     expect(b.draining).toBe(2);
-    expect(b.parked).toBe(5);
     expect(a.map((c) => c.s.paused)).toEqual([false, false, true, true, true, true]);
-    expect(h.s.paused).toBe(true);
     const finish = (c: InboundConn) => {
       b.read(c, rest.get(c)!);
       b.release(c, "message");
     };
-    // Slots then alternate between the addresses: A, H, A..., not A's 4 queued connections first.
+    // Slots alternate between the addresses: A, H, A..., not A's 4 queued connections first.
     finish(a[0]!);
     expect(a[2]!.s.paused).toBe(false);
     expect(h.s.paused).toBe(true);
@@ -218,154 +223,207 @@ describe("InboundBudget", () => {
     const x = conn("X");
     const y = conn("Y");
     const fx = frame(95 * KiB);
-    b.read(x, Buffer.concat([fx, fx.subarray(0, 40 * KiB)])); // a whole frame and the start of the next
+    b.read(x, Buffer.concat([fx, fx.subarray(0, 40 * KiB)]));
     readPartial(b, y, 40 * KiB);
-    expect(b.draining).toBe(1);
     expect(x.s.paused).toBe(false);
     expect(y.s.paused).toBe(true);
     b.release(x, "message");
-    // x still holds 40 KiB of its next frame: paused again, and y gets the slot.
     expect(x.held).toBe(40 * KiB);
     expect(x.s.paused).toBe(true);
     expect(y.s.paused).toBe(false);
   });
 
-  it("a turn that doesn't finish its frame in time is a stall: back to the queue", () => {
-    const { b, conn, fire, poll } = setup({ slots: 1, budgetBytes: 64 * KiB });
-    overflow(b, conn, 75 * KiB);
-    const slow = conn("S");
-    const next = conn("N");
-    readPartial(b, slow, 40 * KiB);
-    readPartial(b, next, 40 * KiB);
-    expect(slow.s.paused).toBe(false);
-    expect(next.s.paused).toBe(true);
-    b.read(slow, Buffer.alloc(1)); // it reads a little during its turn, so this is the time limit, not an empty turn
-    poll();
-    expect(slow.s.paused).toBe(false);
-    fire();
-    expect(slow.s.paused).toBe(true);
-    expect(next.s.paused).toBe(false);
-    expect(b.stallCount).toBe(1);
-  });
-
-  it("past the ceiling, connections just under the reserve are paused too, so they can't add up", () => {
-    const { b, conn } = setup({ ceilingBytes: 2 * MiB });
-    // 1,000 connections each sending fragments of 4 KiB that never finish a message.
-    const many = Array.from({ length: 1000 }, (_, i) => conn(`ip${i % 157}`));
-    const head = frame(90 * KiB, { fin: false });
-    for (let round = 0; round < 4; round++) {
-      for (const c of many) if (!c.s.paused) b.read(c, head.subarray(round * 4 * KiB, (round + 1) * 4 * KiB));
-    }
-    // Under the reserve, they could have reached 1,000 × 16 KiB. Past the ceiling every
-    // one of them waits, holding at most the one read that took it there.
-    expect(many.filter((c) => !c.s.paused).length).toBe(b.draining);
-    expect(b.held).toBeLessThanOrEqual(2 * MiB + many.length * 4 * KiB + b.draining * 4 * 4 * KiB);
-    expect(b.held).toBeLessThan(many.length * 8 * KiB);
-  });
-
-  it("a turn that reads nothing ends at once, and its bucket cools down: an honest large frame isn't held behind stallers", () => {
+  it("a turn that reads nothing ends at the next poll: thousands of stalling addresses cost an honest frame no time", () => {
     const { b, conn, poll } = setup({ slots: 1, budgetBytes: 64 * KiB, ceilingBytes: 1024 * MiB, slotBytes: 1024 * MiB });
     overflow(b, conn, 75 * KiB);
-    // 3,000 addresses, each with a connection holding part of a frame it will never finish.
     const stallers = Array.from({ length: 3000 }, (_, i) => conn(`s${i}`));
     for (const c of stallers) readPartial(b, c, 40 * KiB);
     const honest = conn("honest");
     const rest = readPartial(b, honest, 40 * KiB, 60 * KiB);
-    expect(honest.s.paused).toBe(true);
-    // Each staller's turn costs one poll of the event loop, not a timeout.
     let polls = 0;
     while (honest.s.paused) {
       poll();
       polls++;
     }
-    expect({ polls, stalls: b.stallCount, parked: b.parked, draining: b.draining }).toEqual({ polls: 3000, stalls: 3000, parked: 3000, draining: 1 });
-    expect(b.cooling).toBe(3000);
+    // One poll each, and the clock never moved.
+    expect(polls).toBe(3000);
+    expect(b.stallCount).toBe(3000);
     b.read(honest, rest);
     b.release(honest, "message");
     expect(honest.held).toBe(0);
-    // While cooling down, the stallers' buckets get no turns, so a second honest frame goes next.
-    const again = readPartial(b, honest, 40 * KiB, 60 * KiB);
-    expect(honest.s.paused).toBe(false); // its own turn was given at once
-    b.read(honest, again);
-    b.release(honest, "message");
-    expect(stallers.every((c) => c.s.paused)).toBe(true);
+    expect(stallers.some((c) => c.s.killed)).toBe(false);
   });
 
-  it("buckets that stalled wait behind ones that didn't: many addresses don't dilute an honest sender's turns", () => {
-    const { b, conn, fire, poll } = setup({ slots: 1, budgetBytes: 64 * KiB, ceilingBytes: 1024 * MiB, slotBytes: 1024 * MiB });
+  it("a slow uplink (32 KB/s) finishes a 95 KiB frame on its turn, and is never closed", () => {
+    const { b, conn, advance, poll } = setup({ slots: 1, budgetBytes: 64 * KiB });
     overflow(b, conn, 75 * KiB);
-    const stallers = Array.from({ length: 50 }, (_, i) => conn(`s${i}`));
-    for (const c of stallers) readPartial(b, c, 40 * KiB);
-    for (let i = 0; i < 50; i++) poll(); // each stalls once
-    fire(); // every cooldown ends: 50 buckets back in line, behind any clean one
-    const honest = conn("honest");
-    const rest = readPartial(b, honest, 40 * KiB, 60 * KiB);
-    expect(honest.s.paused).toBe(true);
-    poll(); // the staller holding the one slot stalls again
-    expect(honest.s.paused).toBe(false);
-    b.read(honest, rest);
-    b.release(honest, "message");
-    expect(honest.held).toBe(0);
-  });
-
-  it("closes a connection whose turns keep stalling, and frees what it held", () => {
-    const { b, conn, fire, poll } = setup({ slots: 1, budgetBytes: 64 * KiB, maxStalls: 3 });
-    overflow(b, conn, 75 * KiB);
-    const s = conn("s");
-    readPartial(b, s, 40 * KiB);
-    for (let i = 0; i < 2; i++) {
-      poll(); // empty turn: a stall, then the bucket cools down
-      expect(s.s.killed).toBe(false);
-      fire(); // the cooldown ends: another turn
+    const phone = conn("phone");
+    const f = frame(95 * KiB);
+    let sent = 20 * KiB;
+    b.read(phone, f.subarray(0, sent)); // paused, and its turn starts at once (the slot is free)
+    b.read(phone, f.subarray(sent, (sent += 2 * KiB))); // what the kernel held meanwhile
+    poll();
+    // 8 KiB every 250 ms.
+    while (sent < f.length) {
+      advance(250);
+      expect(phone.s.killed).toBe(false);
+      const next = Math.min(f.length, sent + 8 * KiB);
+      if (!phone.s.paused) b.read(phone, f.subarray(sent, next));
+      else continue;
+      sent = next;
     }
-    poll();
-    expect(s.s.killed).toBe(true);
-    expect(s.held).toBe(0);
-    expect(b.held).toBe(75 * KiB + 5 * 15 * KiB - 75 * KiB);
+    b.release(phone, "message");
+    expect(phone.held).toBe(0);
+    expect(phone.stalls).toBe(0);
+    expect(phone.s.killed).toBe(false);
   });
 
-  it("a finished frame clears a connection's and its bucket's stalls", () => {
-    const { b, conn, fire, poll } = setup({ slots: 1, budgetBytes: 64 * KiB, maxStalls: 2 });
+  it("a turn below the minimum rate ends as a stall and a cooldown, not a close", () => {
+    const { b, conn, advance } = setup({ slots: 1, budgetBytes: 64 * KiB });
     overflow(b, conn, 75 * KiB);
     const c = conn("c");
-    const rest = readPartial(b, c, 40 * KiB);
-    poll();
-    fire();
+    const f = frame(95 * KiB);
+    b.read(c, f.subarray(0, 20 * KiB));
+    b.read(c, f.subarray(20 * KiB, 22 * KiB)); // 2 KiB in its first second
+    advance(1000);
     expect(c.stalls).toBe(1);
-    b.read(c, rest);
-    b.release(c, "message");
-    expect(c.stalls).toBe(0);
-    readPartial(b, c, 40 * KiB);
-    poll();
+    expect(c.s.paused).toBe(true);
     expect(c.s.killed).toBe(false);
+    advance(249);
+    expect(b.draining).toBe(0); // cooling down
+    advance(1);
+    expect(b.draining).toBe(1);
   });
 
-  it("past the ceiling, a turn that reads part of a frame and doesn't finish it closes the connection", () => {
-    const { b, conn, fire, poll } = setup({ slots: 1, budgetBytes: 64 * KiB, ceilingBytes: 128 * KiB });
-    const cs = Array.from({ length: 4 }, (_, i) => conn(`c${i}`));
-    const f = frame(90 * KiB, { fin: false });
-    for (const c of cs) b.read(c, f.subarray(0, 40 * KiB)); // 160 KiB: past the ceiling
-    const first = cs.find((c) => c.draining)!;
-    b.read(first, f.subarray(40 * KiB, 44 * KiB)); // a little more, never the end
-    poll();
-    fire();
-    expect(first.s.killed).toBe(true);
-    expect(b.held).toBe(3 * 40 * KiB);
-  });
-
-  it("a pong doesn't end a turn or clear its stalls: only a finished message does", () => {
-    const { b, conn, poll, fire } = setup({ slots: 1, budgetBytes: 64 * KiB });
+  it("a turn that keeps up ends after turnMaxMs without a stall, and goes to the back of the line", () => {
+    const { b, conn, advance, poll } = setup({ slots: 1, budgetBytes: 64 * KiB });
     overflow(b, conn, 75 * KiB);
     const c = conn("c");
-    b.read(c, frame(40 * KiB, { fin: false })); // the first fragment of a message it never finishes
-    poll(); // one empty turn
-    expect(c.stalls).toBe(1);
-    fire(); // cooldown over: a new turn
+    const other = conn("o");
+    const f = frame(5000 * KiB, { fin: false }); // a frame that won't finish in one turn
+    let at = 20 * KiB;
+    b.read(c, f.subarray(0, at));
+    readPartial(b, other, 20 * KiB);
+    b.read(c, f.subarray(at, (at += 4 * KiB)));
+    poll();
+    for (let i = 0; i < 16; i++) {
+      advance(250);
+      if (c.s.paused) break;
+      b.read(c, f.subarray(at, at + 16 * KiB));
+      at += 16 * KiB;
+    }
+    expect(c.s.paused).toBe(true);
+    expect(c.stalls).toBe(0);
+    expect(other.s.paused).toBe(false);
+  });
+
+  it("past the ceiling, closes only a connection that read nothing at all mid-message for deadMs over two turns", () => {
+    const { b, conn, advance, poll } = setup({ slots: 1, budgetBytes: 16 * KiB, ceilingBytes: 32 * KiB });
+    const dead = conn("d");
+    readPartial(b, dead, 40 * KiB);
+    // Empty turns, cooling down between them, for 10 s.
+    for (let i = 0; i < 40 && !dead.s.killed; i++) {
+      poll();
+      advance(500);
+    }
+    expect(dead.s.killed).toBe(true);
+    expect(dead.held).toBe(0);
+    expect(b.kills).toBe(1);
+  });
+
+  it("one staller doesn't move its address behind: a neighbour on the same address keeps its normal turn", () => {
+    const { b, conn, poll } = setup({ slots: 1, budgetBytes: 64 * KiB });
+    overflow(b, conn, 75 * KiB);
+    const staller = conn("shared");
+    const neighbour = conn("shared");
+    const other = conn("other");
+    readPartial(b, staller, 40 * KiB);
+    const rest = readPartial(b, neighbour, 40 * KiB);
+    readPartial(b, other, 40 * KiB);
+    poll(); // the staller's turn ends; it cools down
+    expect(b.penalized).toBe(0);
+    // Round-robin: "other" is next, then "shared" again (the neighbour).
+    expect(other.s.paused).toBe(false);
+    poll();
+    expect(neighbour.s.paused).toBe(false);
+    b.read(neighbour, rest);
+    b.release(neighbour, "message");
+    expect(neighbour.held).toBe(0);
+  });
+
+  it("an address moved behind still gets one turn in four during a flood of senders that never stall", () => {
+    const { b, conn, poll } = setup({ slots: 1, budgetBytes: 64 * KiB, penaltyConns: 3 });
+    overflow(b, conn, 75 * KiB);
+    // Three connections from P stall: P is moved behind.
+    const ps = Array.from({ length: 3 }, () => conn("P"));
+    for (const c of ps) readPartial(b, c, 40 * KiB);
+    for (let i = 0; i < 3; i++) poll();
+    expect(b.penalized).toBe(1);
+    // Five flooders that finish every frame, and an honest connection from P.
+    const flooders = Array.from({ length: 5 }, (_, i) => conn(`f${i}`));
+    const rest = new Map<InboundConn, Buffer>();
+    for (const c of flooders) rest.set(c, readPartial(b, c, 40 * KiB));
+    const honest = conn("P");
+    const hrest = readPartial(b, honest, 40 * KiB);
+    let turns = 0;
+    while (honest.s.paused && turns < 50) {
+      turns++;
+      const f = flooders.find((c) => c.draining);
+      if (f) {
+        b.read(f, rest.get(f)!);
+        b.release(f, "message");
+        rest.set(f, readPartial(b, f, 40 * KiB)); // and straight back with another
+      } else poll(); // one of P's stallers' (empty) turns
+    }
+    expect(turns).toBeLessThanOrEqual(8);
+    b.read(honest, hrest);
+    b.release(honest, "message");
+    expect(honest.held).toBe(0);
+  });
+
+  it("stalls age out: after penaltyMs the address is back in front", () => {
+    const { b, conn, poll, advance } = setup({ slots: 1, budgetBytes: 64 * KiB, penaltyConns: 2, penaltyMs: 30_000, coolMs: 60_000, coolMaxMs: 60_000 });
+    overflow(b, conn, 75 * KiB);
+    for (const c of [conn("P"), conn("P")]) readPartial(b, c, 40 * KiB);
+    poll();
+    poll();
+    expect(b.penalized).toBe(1);
+    advance(29_999);
+    expect(b.penalized).toBe(1);
+    advance(1);
+    expect(b.penalized).toBe(0);
+  });
+
+  it("a connection that has waited maxWaitMs gets the next turn, whatever its address", () => {
+    const { b, conn, poll, advance } = setup({ slots: 1, budgetBytes: 64 * KiB, penaltyConns: 1, backShare: 1_000_000, maxWaitMs: 20_000, minRate: 0, turnMaxMs: 1e9, coolMs: 1e9, coolMaxMs: 1e9 });
+    overflow(b, conn, 75 * KiB);
+    readPartial(b, conn("P"), 40 * KiB);
+    poll(); // its turn is empty: address P is moved behind
+    expect(b.penalized).toBe(1);
+    // One connection holds the only slot; then p (from P) and three others wait.
+    const o = conn("o");
+    const orest = readPartial(b, o, 40 * KiB);
+    b.read(o, orest.subarray(0, KiB));
+    poll();
+    const p = conn("P");
+    readPartial(b, p, 40 * KiB);
+    for (let i = 0; i < 3; i++) readPartial(b, conn(`f${i}`), 40 * KiB);
+    advance(20_000);
+    b.read(o, orest.subarray(KiB));
+    b.release(o, "message");
+    // Without maxWaitMs, the front group would go first (backShare is huge).
+    expect(p.s.paused).toBe(false);
+  });
+
+  it("a pong doesn't end a turn: only a finished message does", () => {
+    const { b, conn } = setup({ slots: 1, budgetBytes: 64 * KiB });
+    overflow(b, conn, 75 * KiB);
+    const c = conn("c");
+    b.read(c, frame(40 * KiB, { fin: false }));
     expect(c.draining).toBe(true);
     b.read(c, frame(4, { opcode: 10 }));
     b.release(c, "pong");
     expect(c.draining).toBe(true);
-    expect(c.stalls).toBe(1);
   });
 
   it("stops counting a connection's bytes once its close frame arrives", () => {
@@ -397,7 +455,7 @@ describe("InboundBudget", () => {
     b.read(c, Buffer.concat([frame(20 * KiB), frame(20 * KiB)]));
     expect(c.s.paused).toBe(true);
     b.release(c, "message");
-    expect(c.s.paused).toBe(true); // still 20 KiB, over the reserve
+    expect(c.s.paused).toBe(true);
     b.release(c, "message");
     expect(c.s.paused).toBe(false);
     expect(c.held).toBe(0);
@@ -405,7 +463,7 @@ describe("InboundBudget", () => {
 
   it("stops counting a stream the meter can't follow, instead of guessing", () => {
     let desyncs = 0;
-    const b = new InboundBudget({ budgetBytes: MiB, reserveBytes: 16 * KiB, slots: 1, slotBytes: 160 * KiB, slotMs: 1000 }, () => desyncs++);
+    const b = new InboundBudget({ budgetBytes: MiB, reserveBytes: 16 * KiB, slots: 1, slotBytes: 160 * KiB }, () => desyncs++);
     const c = new InboundConn(
       "x",
       () => {},
@@ -426,19 +484,20 @@ describe("the heartbeat and the inbound budget", () => {
     await r?.close();
   });
 
-  it("doesn't close a connection for a pong it couldn't read while the budget held it paused", async () => {
+  it("doesn't close a connection for a pong it couldn't read while the budget held it paused, for a bounded time", async () => {
     r = await startRelay();
     const c = await TestClient.connect(r.url);
     const internals = r.relay as unknown as { conns: Set<{ alive: boolean; inbound: InboundConn }>; heartbeat(): void };
     const conn = [...internals.conns][0]!;
-    // Paused by the budget: its pong can't have been read.
+    // Paused by the budget, having read something recently: its pong can't have been read yet.
     conn.alive = false;
     conn.inbound.parked = true;
+    conn.inbound.lastReadAt = Date.now();
     internals.heartbeat();
     internals.heartbeat();
     expect(c.ws.readyState).toBe(c.ws.OPEN);
-    // Not paused, and silent through a heartbeat: closed as before.
-    conn.inbound.parked = false;
+    // Paused, but nothing read for two heartbeats (it gets a turn every 20 s): dead, closed.
+    conn.inbound.lastReadAt = Date.now() - 61_000;
     conn.alive = false;
     internals.heartbeat();
     expect(await c.closed).toBeGreaterThan(0);

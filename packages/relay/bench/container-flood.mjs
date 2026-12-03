@@ -4,7 +4,8 @@
 // it runs one attack for `seconds` while two honest canaries, each on its own
 // thread, measure delivery latency: load.mjs's (10 pairs, 1 KiB envelopes, one
 // a second each, plus a new device every 2 s) and a large one (2 pairs, 60 KB
-// envelopes, one every 2 s each). It polls the relay's /debug/stats every
+// envelopes, one every 2 s each), plus a slow uplink: a 63 KiB envelope written
+// at 32 KB/s (256 kbit/s) every 4 s. It polls the relay's /debug/stats every
 // 250 ms and prints one JSON line.
 //   near-limit  load.mjs's flood: 20 addresses × 64 authenticated connections,
 //               each writing 95 KiB frames of JSON the relay must refuse
@@ -47,7 +48,9 @@ function canary(start) {
 }
 const small = canary({ pairs: 10, everyMs: 1000, space: 250 });
 const large = canary({ pairs: 2, everyMs: 2000, space: 251, size: 60_000 });
-await Promise.all([small.ready, large.ready]);
+// A phone on a 256 kbit/s uplink: a 63 KiB envelope (a 65 KB frame) written at 32 KB/s, every 4 s.
+const slow = canary({ pairs: 1, everyMs: 4000, space: 253, size: 63 * 1024, slowBps: 32_000 });
+await Promise.all([small.ready, large.ready, slow.ready]);
 
 const conns = [];
 let stop = false;
@@ -88,7 +91,7 @@ if (ATTACK === "fragments") {
   );
 }
 const before = await stats();
-await Promise.all([small.call("reset"), large.call("reset")]);
+await Promise.all([small.call("reset"), large.call("reset"), slow.call("reset")]);
 
 if (ATTACK === "fragments") {
   const piece = Buffer.alloc(5 * 1024, 0x78);
@@ -137,11 +140,11 @@ const snap = async (cv) => {
   const { id: _id, ok: _ok, ...c } = await cv.call("snapshot");
   return { sent: c.sent, latencyMs: c.latencyMs, refused: c.refused, overdue: c.overdue5s, reconnects: c.reconnects, newcomerConnectMs: c.newcomerConnectMs, newcomerFailed: c.newcomerFailed };
 };
-const [cs, cl] = [await snap(small), await snap(large)];
+const [cs, cl, cw] = [await snap(small), await snap(large), await snap(slow)];
 const after = await stats().catch(() => undefined);
 const open = conns.filter((x) => x.open).length;
 for (const x of conns) x.terminate();
-await Promise.all([small.stop(), large.stop()]);
+await Promise.all([small.stop(), large.stop(), slow.stop()]);
 console.log(
   JSON.stringify({
     attack: ATTACK,
@@ -159,5 +162,6 @@ console.log(
     replies,
     canary: cs,
     largeCanary: cl,
+    slowUplinkCanary: cw,
   }),
 );

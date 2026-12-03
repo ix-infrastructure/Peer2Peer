@@ -24,7 +24,7 @@ import { WebSocketServer, WebSocket, type RawData } from "ws";
 import type { RelayConfig } from "./config.js";
 import { createRelayCrypto, type RelayCrypto, type VerifiedCap, type VerifiedDeviceCert, type OuterEnvelope } from "./crypto.js";
 import { IdentityService } from "./identity.js";
-import { defaultInboundBudget, InboundBudget, InboundConn, INBOUND_RESERVE_BYTES, INBOUND_SLOT_MS, INBOUND_SLOTS, SOCKET_READ_BYTES } from "./inbound.js";
+import { defaultInboundBudget, InboundBudget, InboundConn, INBOUND_RESERVE_BYTES, INBOUND_SLOTS, SOCKET_READ_BYTES } from "./inbound.js";
 import { LID_RE, LinkMailboxes, type LinkSlot } from "./links.js";
 import { ADMIT_RE, Membership } from "./members.js";
 import { createLogger, redact, type Logger } from "./log.js";
@@ -374,7 +374,6 @@ export class Relay {
         reserveBytes: INBOUND_RESERVE_BYTES,
         slots: INBOUND_SLOTS,
         slotBytes: L.frameBytes + SOCKET_READ_BYTES,
-        slotMs: INBOUND_SLOT_MS,
       },
       () => {
         this.metrics.inc("inbound_meter_desync");
@@ -632,9 +631,10 @@ export class Relay {
   private heartbeat(): void {
     if (this.members.enabled && this.members.expire()) this.enforceMembers();
     for (const c of this.conns) {
-      // A connection the inbound budget paused can't have read its pong. It is
-      // bounded there instead: one whose turns keep stalling is closed (src/inbound.ts).
-      if (!c.alive && !c.inbound.parked) {
+      // A connection the inbound budget holds paused can't have read its pong.
+      // It gets a turn at least every 20 s (src/inbound.ts), so one that has
+      // read nothing for two heartbeats is dead, paused or not.
+      if (!c.alive && !this.inbound.heldPaused(c.inbound, 2 * HEARTBEAT_MS)) {
         c.ws.terminate();
         continue;
       }
@@ -801,7 +801,7 @@ export class Relay {
         parked: this.inbound.parked,
         draining: this.inbound.draining,
         ceilingBytes: this.inbound.ceilingBytes,
-        cooling: this.inbound.cooling,
+        penalized: this.inbound.penalized,
         stalls: this.inbound.stallCount,
         kills: this.inbound.kills,
         pauses: this.inbound.pauses,
