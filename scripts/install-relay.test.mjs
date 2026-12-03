@@ -118,6 +118,9 @@ test("#156: on Linux 4.15 or later the container's kernel TCP receive buffers ar
     assert.ok(run?.includes("--sysctl 'net.ipv4.tcp_rmem=4096 16384 32768'"), `${kernel}: ${run}`);
     assert.doesNotMatch(r.err, /TCP receive buffers/);
   }
+  const node = sh(["--dry-run", ...URL], NODE_LINUX);
+  assert.equal(node.code, 0, node.all);
+  assert.match(node.out, /note: without a container, the kernel's TCP receive buffers can't be capped/);
   for (const kernel of ["4.14.336", "3.10.0-1160.el7.x86_64", "unknown"]) {
     const r = sh(["--dry-run", ...URL], { ...JETSON, P2P_DETECT_KERNEL: kernel, P2P_DETECT_DATA_DEVICE: "/dev/sda1" });
     const run = r.out.split("\n").find((l) => l.startsWith("+ docker run"));

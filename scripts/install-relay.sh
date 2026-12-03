@@ -459,6 +459,11 @@ build_tree() {
   done
 }
 
+# The Node paths have no per-relay setting for kernel TCP receive buffers (#156).
+node_buffers_note() {
+  say "note: without a container, the kernel's TCP receive buffers can't be capped for the relay alone. For a relay strangers can reach, prefer Docker on Linux; see 'Inbound buffer budget' in docs/run-a-relay.md."
+}
+
 install_node_macos() {
   NODE_BIN=${P2P_NODE_BIN:-$(command -v node || echo /usr/local/bin/node)}
   check_path "node's path" "$NODE_BIN"
@@ -466,6 +471,7 @@ install_node_macos() {
   home=$HOME
   only_chars "$home" "$PATH_CHARS" || home="/Users/<you>"
   say "plan: Node $NODE_V on macOS, preset $PRESET. This script doesn't install launchd jobs; to run the relay at boot:"
+  node_buffers_note
   cat <<EOF
 
   1. Build it (from a checkout):
@@ -513,7 +519,7 @@ install_node_linux() {
     take_dir "$DATA_DIR" "$relay_uid"
   fi
   say "plan: Node $NODE_V with systemd, preset $PRESET, MemoryMax ${MEM_LIMIT}M, heap ${HEAP} MiB, database in $DB_DIR"
-  say "note: the Node path can't cap the kernel's TCP receive buffers for the relay alone (only Docker can, per container). For a relay strangers can reach, prefer Docker; see "Inbound buffer budget" in docs/run-a-relay.md."
+  node_buffers_note
   warn_if_flash "${P2P_DETECT_DATA_DEVICE-$(device_of "$DB_DIR")}"
   find_source
   if [ "$DRY_RUN" = 0 ] && [ -e "$INSTALL_DIR" ] && [ "$REPLACE" = 0 ]; then

@@ -431,6 +431,7 @@ function New-LockedDirectory([string]$Path) {
         }
         if ((Get-DirState $DataDir -AdminOnly) -eq 'foreign') { throw "-DataDir $DataDir already holds files that aren't the relay's, or belongs to another user; use a new or empty folder." }
         Write-Say "plan: Node $nodeText, Scheduled Task as local account p2p-relay, preset $Preset, heap $heap MiB, install in $installDir, database in $DataDir"
+        Write-Say "note: without a container, the kernel's TCP receive buffers can't be capped for the relay alone. For a relay strangers can reach, prefer Docker; see 'Inbound buffer budget' in docs/run-a-relay.md."
         if (-not $DryRun -and (Test-Path "$installDir\app") -and -not $Replace) { throw "$installDir exists; rerun with -Replace to upgrade it." }
         $src = Get-RelaySource
 
