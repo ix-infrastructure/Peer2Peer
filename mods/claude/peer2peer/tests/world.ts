@@ -550,29 +550,61 @@ export const message = (w: World, over: Record<string, unknown> = {}) => ({
 
 export const lastStatus = (w: World) => [...ran(w, 'status')].reverse()[0]?.argv ?? []
 
+/** The most `growth(...).ratio` a linear call may show (about 4 when linear, about 16 when quadratic). */
+export const GROWTH_LIMIT = 10
+
 /**
  * How a call's cost grows from input size n to 4n: about 4 when linear, about 16 when quadratic, against
  * the same machine (a slow runner cancels out). The number of calls per timing is raised until n's
- * timing is about 10 ms, so a timer tick can't hide the growth; each size is then the best of 7 runs.
- * `totalMs`: how long one round at 4n took, for a loose absolute bound beside the ratio.
+ * timing is about 10 ms, so a timer tick can't hide the growth.
+ *
+ * Each attempt times n and 4n as a paired sample (same load window), drops the pairs whose small timing
+ * is an outlier (more than 1.25x the fastest one), and takes the median of the remaining pairs' ratios. The
+ * median ignores both a lucky and an unlucky pair; a minimum would pick a pair whose small run was
+ * slowed and make a quadratic scan look cheaper than it is. Independent "best of" timings for each
+ * size would let a quiet spell land on only one size. The lowest attempt median is kept, so a noisy
+ * attempt is measured again (load noise is much less likely to repeat; a quadratic scan stays ~16).
+ * `totalMs`: one round at 4n, for a loose absolute bound (seconds) beside the ratio.
  */
 export function growth(call: (n: number) => void, n: number): { ratio: number; totalMs: number } {
   const time = (m: number, reps: number) => {
-    let best = Infinity
-    for (let k = 0; k < 7; k++) {
-      const t0 = performance.now()
-      for (let i = 0; i < reps; i++) call(m)
-      best = Math.min(best, performance.now() - t0)
-    }
-    return best
+    const t0 = performance.now()
+    for (let i = 0; i < reps; i++) call(m)
+    return performance.now() - t0
   }
   call(n) // warm up (JIT)
+  call(4 * n)
   // Calibrated to about 10 ms; a re-timing a little under it (noise) is fine, but far under it means n
-  // can't be timed (the calls finish within a few timer ticks even repeated 4096 times).
+  // can't be timed (the calls finish within a few timer ticks even repeated 4096 times). A one-off
+  // pause can stop the first calibration early; if the verification probe is then too short, resume
+  // doubling until the probe is measurable or the cap is reached.
   let reps = 1
-  while (reps < 4096 && time(n, reps) < 10) reps *= 2
-  const small = time(n, reps)
-  if (small < 3) throw new Error(`growth: n=${n} is too small to time (${small.toFixed(2)} ms for ${reps} calls): use a larger n`)
-  const big = time(4 * n, reps)
-  return { ratio: big / small, totalMs: big / reps }
+  let probe = 0
+  for (;;) {
+    while (reps < 4096 && time(n, reps) < 10) reps *= 2
+    probe = time(n, reps)
+    if (probe >= 3) break
+    if (reps >= 4096) {
+      throw new Error(`growth: n=${n} is too small to time (${probe.toFixed(2)} ms for ${reps} calls): use a larger n`)
+    }
+    reps *= 2
+  }
+  let ratio = Infinity
+  let totalMs = Infinity
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const pairs: { small: number; big: number }[] = []
+    for (let k = 0; k < 7; k++) {
+      pairs.push({ small: time(n, reps), big: time(4 * n, reps) })
+    }
+    const floor = Math.min(...pairs.map(p => p.small))
+    const kept = pairs.filter(p => p.small <= floor * 1.25)
+    const use = kept.length > 0 ? kept : pairs
+    const ratios = use.map(p => p.big / Math.max(p.small, 1e-3)).sort((x, y) => x - y)
+    const median = (ratios[(ratios.length - 1) >> 1]! + ratios[ratios.length >> 1]!) / 2
+    ratio = Math.min(ratio, median)
+    totalMs = Math.min(totalMs, Math.min(...use.map(p => p.big / reps)))
+    // Clearly linear: stop early. Well under quadratic (~16).
+    if (median < 6) break
+  }
+  return { ratio, totalMs }
 }
