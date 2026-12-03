@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Proposed, revised after security re-review (see section 9). Accepted on 2026-12-03 unless new comments raise blocking issues; step 1 only is planned. |
+| **Status** | Accepted (2026-12-03), with the security re-review's edits N1–N5 (section 9). Step 1 only is approved: clients read floors and show who is behind; nothing emits a floor. Step 2 needs its own decision on [#37](https://github.com/ix-infrastructure/Peer2Peer/issues/37). |
 | **Date** | 2026-11-05, revised 2026-11-19 and 2026-11-30 |
 | **Applies to** | [protocol.md](../protocol.md) v3 draft 3 (protocol 3.1), §3.3 circle versions and proposals, as an additive amendment with a two-step rollout per [compatibility.md](../compatibility.md) |
 | **Discussion** | [#37](https://github.com/ix-infrastructure/Peer2Peer/issues/37) |
