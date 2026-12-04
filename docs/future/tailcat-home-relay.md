@@ -45,13 +45,13 @@ We **don't fork** tailcat (see the audit). The sidecar sets the library's option
 
 A tailcat address embeds the WireGuard pre-shared key, so **the address is a secret**: anyone holding it can open a tunnel. The relay's **name** and its **address** are therefore kept apart.
 
-- **The name** is what `RELAY_URL` is set to: `wss+tc://<fingerprint>/v3`, where the fingerprint is a hash of the server's public node key. It's not secret. The relay publishes its URL in its startup log, `/.well-known/p2p-relay.json`, the pre-auth `hello` frame, and the `relays` list inside every capability. Auth signatures bind to it as they do today, so a certificate for one relay can't be replayed against another.
+- **The name** is what `RELAY_URL` is set to: `wss+tc://<relay-id>/v3`, where the relay ID is 26 random base32 characters (lowercase, 130 bits), made once at install. It isn't derived from any tunnel key, so it survives rotation and doesn't tell a DERP operator which node key belongs to this relay. It's not secret. The canonical form is defined explicitly, not left to URL parsing: WHATWG treats `wss+tc:` hosts as opaque, so they aren't lowercased or normalized. Canonicalization lowercases the ID, refuses a port, userinfo, query or fragment, and requires the path `/v3`. The relay publishes its URL in its startup log, `/.well-known/p2p-relay.json`, the pre-auth `hello` frame, and the `relays` list inside every capability. Auth signatures bind to it as they do today, so a certificate for one relay can't be replayed against another.
 - **The address** (`tc…`) travels only in invite codes, which are already secrets, and in a member-only, end-to-end-encrypted circle message that maps a name to its address. Each client stores it in its secret store (the keychain where there is one), keyed by the name. It never appears in a relay URL, a capability, a log line, an error, `p2p doctor`/`status` output, the TUI, the mod's notices or a bug-report bundle. A test checks every output path, as for invite codes.
 - **Display** shows the name, which already carries no secret. No part of the address is ever shown, because a suffix of it can contain pre-shared-key bytes.
 
 ### Rotating the address
 
-`p2p-tunnel rotate` makes a new key and pre-shared key, so the address changes. The relay's name changes with the key. Rotation is for a leaked address, and it only helps after the leaker is gone:
+`p2p-tunnel rotate` makes a new key and pre-shared key, so the address changes. The relay's **name stays the same**, so auth signatures, identity documents and capabilities that list it keep working, and clients on either address sign against the same `RELAY_URL`. Rotation is for a leaked address, including an invite that leaked unused: invites expire, but the address inside them doesn't. It only helps after the leaker is gone:
 - **Remove the member first.** A member who leaked the address gets the new one too, otherwise.
 - **Keep an overlap window** (default 72 hours) where the sidecar serves both addresses. The old address then admits only keys already proven (see below) and no new ones. Members who are offline during the window, and circles where this is the only relay, need the new address through another relay or a fresh invite. `rotate` says so when it runs.
 
@@ -60,9 +60,10 @@ A tailcat address embeds the WireGuard pre-shared key, so **the address is a sec
 There are two gates, and the second is unchanged.
 
 **1. Tunnel admission (the sidecar).** Holding the address is what lets a client complete the WireGuard handshake. But tailcat asks `AllowClient` earlier: when an unauthenticated announcement arrives over DERP, before any handshake. Sending one needs only the server's public node key, which the DERP operator sees. So admission can't be trusted as proof of anything, and the sidecar treats admitted keys in two tiers:
-- **Proven keys:** a key becomes proven only when the relay tells the sidecar that a connection from that key authenticated as an allowed member. Proven keys are stored (0600) and admitted at once.
-- **Unproven keys:** admitted at a small rate (default 10 an hour, burst 20), with a short TTL (default 60 s). A key that doesn't finish relay auth in that time is dropped with `DisconnectClient`. Negative answers are remembered, since rejected clients retry every second.
-- **Capacity:** the connected-key cap is no higher than the relay's own connection cap, and most of it is reserved for proven keys. Unproven keys share a small slice (default 16), so announcements without the pre-shared key can't crowd members out.
+- **Proven keys:** a key becomes proven only when the relay tells the sidecar that a connection from that key authenticated as an allowed member. The signal carries a hash of the member's identity. Proven keys are stored (0600) with that hash and admitted at once. They're capped per identity (default 4: a member's devices), so one member can't mint unlimited per-key buckets. They're revoked when that identity leaves the allow-list (the relay already re-reads it), and expire after 30 days without a successful auth.
+- **Announced keys:** anyone who knows the server's public node key can announce, without the pre-shared key. These are admitted into a small, cheap slice (default 16) with a short TTL (default 30 s), then dropped with `DisconnectClient` unless a TCP connection arrives. Negative answers are remembered, since rejected clients retry every second. Announcing alone never spends the onboarding budget below.
+- **Unproven keys:** a key that has opened a TCP connection through the tunnel has completed the WireGuard handshake, so it holds the pre-shared key. Only then is it charged against the onboarding rate (default 10 an hour, burst 20). It has a TTL to finish relay auth that scales with the relay's `POW_BITS` (default 60 s at 0 bits, up to 10 minutes), and is dropped if it doesn't.
+- **Capacity:** the connected-key cap is no higher than the relay's own connection cap, and most of it is reserved for proven keys. So announcements, including from a DERP operator, can't crowd members out or block new members from joining.
 - **Blocking:** `p2p-tunnel block <key>` disconnects a key and denies it from then on.
 
 The relay reports "this key authenticated as a member" over the sidecar's local control socket, keyed by the synthetic address below. This needs a small relay change.
@@ -102,8 +103,18 @@ The audit on #29 proposed running our own DERP, A or C. **This note changes that
 
 ## Compatibility
 
-- **Today,** clients canonicalize relay URLs and accept only `wss:`. Relay URLs are bound into auth signatures and capabilities, so `wss+tc:` is a protocol change: a v3 minor version with a capability flag (`relay.tc.v1`).
-- **Older clients** must skip `wss+tc://` entries in relay lists and invites, not reject the whole list. That needs a release in which they skip unknown schemes, before any client emits `wss+tc://`. The cross-version matrix checks both directions.
+`wss+tc:` is a protocol change, and a breaking one for older software.
+- **Today,** `canonicalRelayUrl` (`packages/core/src/v3/relayurl.ts`) accepts only `wss:`, in both clients and relays. Relay URLs appear in three signed or secret structures:
+  - identity documents;
+  - invites;
+  - capabilities.
+  Each one rejects the **whole** structure as malformed if any entry isn't `wss:`. A signed identity document can't be partly accepted. So a member who lists a tailcat relay becomes unverifiable to every older client and relay.
+- **Link codes** can't express the scheme at all, because the relay part is the URL with `wss://` removed and put back on parsing. Link codes need a new form, for example `tc.<relay-id>`, which older clients reject cleanly.
+- **The relay's HTTP paths** (`relayHttpsBase`, which turns the name into an `https://` URL, and the §5.6 document API) must go through the sidecar for a tailcat relay. Otherwise a client would look up the relay ID in public DNS and dial it on the open internet. A test makes sure no code path resolves a `wss+tc` name.
+- **Rollout:**
+  - The new scheme is a v3 minor version with a capability flag (`relay.tc.v1`).
+  - A client or relay may emit `wss+tc://` in a structure only when everyone who will verify it supports the flag. For a circle, that's a version floor under RFC 0002 step 2, which needs its own decision first. Until then, the feature can only be used in circles whose owner turns it on knowingly, and the CLI warns which members can't verify it.
+  - The cross-version matrix covers clients and relays in both directions.
 - **The spec text** goes in `docs/protocol.md` with the implementation PR, under GOVERNANCE.md.
 
 ## Packaging
@@ -121,14 +132,14 @@ The audit on #29 proposed running our own DERP, A or C. **This note changes that
 
 - **The tunnel is down:** `p2p` reports the relay unreachable, as for any relay, and uses the circle's other relays. Mail waits on the relay as today.
 - **The address leaked:** remove the member if a member leaked it, then rotate. The two-tier admission and members-only mode limit what a holder can do in the meantime.
-- **Someone floods unauthenticated announcements** (including the DERP operator): they use up the unproven slice and its rate. Proven members keep their reserved capacity.
+- **Someone floods unauthenticated announcements** (including the DERP operator): they fill only the announced-key slice. They can't spend the onboarding rate, which needs the pre-shared key, and proven members keep their reserved capacity.
 - **The DERP server is down:** tunnels that already went direct keep working. New tunnels fail until it's back. An address names one region today, so there is no failover between regions yet.
 - **A tailcat release breaks the wire format:** both ends use the same pinned version from one Peer2Peer release. The cross-version matrix gains a tunnel case before this ships.
 
 ## Steps
 
 1. **This note.** Review, then decide the DERP default (A, B or C) on #29.
-2. **Older clients skip unknown relay schemes.** A small change that must ship a release ahead of everything else.
+2. **Compatibility groundwork:** the `relay.tc.v1` flag, the link-code form, and how circles gate on it, possibly through RFC 0002 step 2. It needs its own review, because it touches three signed structures.
 3. **A prototype on a branch.** Build `p2p-tunnel` server and client modes, connect a relay through it in one network namespace, and run the relay's adversarial suite through the tunnel. No release.
 4. **Core and relay support.** Parse `wss+tc://` names, the secret store for addresses, the output test, spawning the client, the per-key `X-Forwarded-For`, and the relay's "authenticated as member" signal. Each lands as its own reviewed PR.
 5. **Installer and release workflow:** `--tunnel`, the namespace checks, binaries, hashes, provenance.
