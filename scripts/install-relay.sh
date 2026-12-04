@@ -48,8 +48,8 @@
 # release.yml attaches a deterministic peer2peer-<ver>-src.tar.gz; GitHub's
 # generated /archive/ tarballs aren't guaranteed to be byte-stable, so the
 # scripts never use those.
-RELAY_VERSION="0.1.5"
-RELAY_SOURCE_SHA256="aaeb7d2c96b6ddc56189b3acf487dff2845d6450dd5fb13400d9f9a0be28d38c"
+RELAY_VERSION="0.1.6"
+RELAY_SOURCE_SHA256="ebb2329bc5fdeee0b98fbfb840211d6b0ac3beecffb6f694bb1c18031385f7b4"
 RELAY_SOURCE_URL_BASE="https://github.com/ix-infrastructure/Peer2Peer/releases/download"
 # TODO(first release): once releases publish a multi-arch image (for example on
 # GHCR), pull it by digest here instead of building locally.

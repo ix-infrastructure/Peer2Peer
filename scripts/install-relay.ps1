@@ -85,8 +85,8 @@ function Install-P2PRelay {
     # never used.
     # TODO: once releases publish a multi-arch image
     # (for example on GHCR), pull it by digest instead of building locally.
-    $RelayVersion = '0.1.5'
-    $RelaySourceSha256 = 'aaeb7d2c96b6ddc56189b3acf487dff2845d6450dd5fb13400d9f9a0be28d38c'
+    $RelayVersion = '0.1.6'
+    $RelaySourceSha256 = 'ebb2329bc5fdeee0b98fbfb840211d6b0ac3beecffb6f694bb1c18031385f7b4'
     $RelaySourceUrlBase = 'https://github.com/ix-infrastructure/Peer2Peer/releases/download'
 
     $image = 'peer2peer/relay:local'
