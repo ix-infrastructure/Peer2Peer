@@ -48,9 +48,65 @@ export const INITIAL_REF = "70b86c7";
 export const SUPPORTED_RELEASES = 2;
 const EXT_COPY = "mods/claude/peer2peer/ext/node_modules/@peer2peer/ext-ix";
 const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const NPM_INSTALL_RETRY_DELAYS_MS = [30_000, 60_000, 90_000, 120_000];
+const NPM_INSTALL_MAX_ATTEMPTS = NPM_INSTALL_RETRY_DELAYS_MS.length + 1;
 
 function sh(cmd, args, opts = {}) {
   return execFileSync(cmd, args, { cwd: ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, ...opts });
+}
+
+function hasReleaseTag(version) {
+  const tag = `v${version}`;
+  return sh("git", ["tag", "--list", tag]).split(/\r?\n/).some((candidate) => candidate.trim() === tag);
+}
+
+function npmTargetErrorKind(error) {
+  const output = [error?.stderr, error?.stdout, error?.message].map(String).join("\n");
+  if (/\bETARGET\b/i.test(output)) return "ETARGET";
+  if (/\bnotarget\b/i.test(output)) return "notarget";
+  return undefined;
+}
+
+function errorDetail(error) {
+  return String(error?.stderr ?? error?.message ?? error).trim().slice(-400);
+}
+
+const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+
+export async function runNpmWithRegistryRetry(args, cwd, version, {
+  runNpm = npm,
+  released = hasReleaseTag,
+  wait = sleep,
+  log = (message) => console.warn(message),
+} = {}) {
+  let releaseTagExists;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return runNpm(args, cwd);
+    } catch (error) {
+      const targetError = npmTargetErrorKind(error);
+      if (!targetError) throw error;
+      if (releaseTagExists === undefined) releaseTagExists = released(version);
+      if (!releaseTagExists) {
+        throw new Error(
+          `npm install for @peer2peer/cli@${version} returned ${targetError}, but v${version} is not a git release tag; not waiting for npm registry propagation. ${errorDetail(error)}`,
+          { cause: error },
+        );
+      }
+      if (attempt >= NPM_INSTALL_MAX_ATTEMPTS) {
+        throw new Error(
+          `npm install for @peer2peer/cli@${version} still returned ${targetError} after ${attempt} attempts while waiting for npm registry propagation. ${errorDetail(error)}`,
+          { cause: error },
+        );
+      }
+
+      const delay = NPM_INSTALL_RETRY_DELAYS_MS[attempt - 1];
+      log(
+        `npm registry propagation: @peer2peer/cli@${version} is a git release (v${version}) but npm returned ${targetError}. Waiting ${delay / 1000}s before retry ${attempt + 1}/${NPM_INSTALL_MAX_ATTEMPTS}.`,
+      );
+      await wait(delay);
+    }
+  }
 }
 
 /**
@@ -160,7 +216,7 @@ function registryIntegrity(name, version) {
  * checked against the registry's, and `npm audit signatures` checks every installed package's registry
  * signature and provenance attestation where it has one. Returns undefined when the CLI isn't published.
  */
-export function installFromNpm(version, dir) {
+export async function installFromNpm(version, dir) {
   if (!EXACT_VERSION.test(version)) throw new Error(`--npm takes exact versions (like 0.1.0), not ${JSON.stringify(version)}`);
   const want = { "@peer2peer/cli": registryIntegrity("@peer2peer/cli", version) };
   if (!want["@peer2peer/cli"]) return undefined;
@@ -170,7 +226,11 @@ export function installFromNpm(version, dir) {
   mkdirSync(proj, { recursive: true });
   writeFileSync(join(proj, "package.json"), JSON.stringify({ name: "p2p-matrix-baseline", private: true, version: "0.0.0" }));
   const before = new Date(Math.max(...Object.values(want).map((w) => Date.parse(w.published))) + 1000).toISOString();
-  npm(["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", `--before=${before}`, ...Object.keys(want).map((n) => `${n}@${version}`)], proj);
+  await runNpmWithRegistryRetry(
+    ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", `--before=${before}`, ...Object.keys(want).map((n) => `${n}@${version}`)],
+    proj,
+    version,
+  );
   try {
     npm(["audit", "signatures"], proj);
   } catch (e) {
@@ -551,7 +611,7 @@ export async function runMatrix(opts = {}) {
     for (const ref of base.refs) checkRef(ref);
     for (const ref of base.refs) olds.push(bundleAt(ref, cache));
     for (const v of base.npm) {
-      const o = installFromNpm(v, cache);
+      const o = await installFromNpm(v, cache);
       if (o) olds.push(o);
       else skipped.push({ ref: `npm:${v}`, reason: `@peer2peer/cli@${v} is not published on npm (yet): skipped` });
     }
