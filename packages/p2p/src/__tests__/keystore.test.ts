@@ -88,6 +88,17 @@ function secretsOf(k: { spk: string; kpk: string; ik?: string }): string[] {
   return [k.spk, k.kpk, ...(k.ik ? [k.ik] : []), "p2p1."];
 }
 
+function expectSameKeys(actual: unknown, expected: KeysDoc): void {
+  const fields = new Set([
+    ...Object.keys(expected),
+    ...(actual !== null && typeof actual === "object" ? Object.keys(actual) : []),
+  ]);
+  const value = (document: unknown, field: string): unknown =>
+    document !== null && typeof document === "object" ? Reflect.get(document, field) : undefined;
+  const differingFields = [...fields].filter((field) => value(actual, field) !== value(expected, field));
+  expect(differingFields, "Key document fields differ").toEqual([]);
+}
+
 function expectNoSecretsIn(texts: string[], secrets: string[]): void {
   for (const t of texts) for (const s of secrets) expect(t.includes(s), `a command line held key material: ${s.slice(0, 6)}…`).toBe(false);
 }
@@ -299,8 +310,8 @@ describe("the key store: moves, read-back, fail closed", () => {
     expect(readFileSync(other).equals(process.platform === "win32" ? otherBytes : Buffer.alloc(otherBytes.length, 0))).toBe(true);
     expect(JSON.parse(readFileSync(markerFile(home), "utf8"))).toMatchObject({ backend: "keychain", service: serviceFor(home) });
     // Loads give the same keys.
-    expect(await st.get("keys")).toEqual(keys);
-    expect(await new CliState(home).get("keys")).toEqual(keys);
+    expectSameKeys(await st.get("keys"), keys);
+    expectSameKeys(await new CliState(home).get("keys"), keys);
     // No command line ever held them.
     expectNoSecretsIn(fake.argv(), secretsOf(keys));
     expect(keyStoreStatus(home)).toMatchObject({ configured: "keychain", keys: "keychain", readable: true, item: { service: serviceFor(home), account: keys.did } });
@@ -315,11 +326,11 @@ describe("the key store: moves, read-back, fail closed", () => {
     // Other secrets under this device's name over a sealed keys.json: refused (the item may be their only copy).
     useKeychainForTests(macosKeychain(fake.run, { exists: () => true }));
     await expect(new CliState(home).put("keys", { ...keys, kpk: makeKeys().kpk })).rejects.toMatchObject({ code: "keychain_mismatch" });
-    expect(await new CliState(home).get("keys")).toEqual(keys);
+    expectSameKeys(await new CliState(home).get("keys"), keys);
 
     const back = await moveKeysToFiles(st.keyStore);
     expect(back).toMatchObject({ backend: "file", moved: true });
-    expect(JSON.parse(readFileSync(join(home, "cli", "keys.json"), "utf8"))).toEqual(keys);
+    expectSameKeys(JSON.parse(readFileSync(join(home, "cli", "keys.json"), "utf8")), keys);
     expect(fake.items.size).toBe(0);
     expect(configuredBackend(home)).toBe("file");
     expectNoSecretsIn(fake.argv(), secretsOf(keys));
@@ -428,11 +439,11 @@ describe("the key store: moves, read-back, fail closed", () => {
     await st.put("keys", keys);
     writeFileSync(markerFile(home), JSON.stringify({ v: 1, backend: "keychain" }));
     // The secrets in keys.json are the keys meanwhile.
-    expect(await st.get("keys")).toEqual(keys);
+    expectSameKeys(await st.get("keys"), keys);
     expect(keyStoreStatus(home).problem).toMatch(/hasn't finished/);
     await moveKeysToKeychain(st.keyStore);
     expect(JSON.parse(readFileSync(join(home, "cli", "keys.json"), "utf8")).spk === undefined).toBe(true);
-    expect(await new CliState(home).get("keys")).toEqual(keys);
+    expectSameKeys(await new CliState(home).get("keys"), keys);
     // Again: nothing to do.
     expect((await moveKeysToKeychain(st.keyStore)).moved).toBe(false);
   });
@@ -448,7 +459,7 @@ describe("the key store: moves, read-back, fail closed", () => {
     const r = await moveKeysToFiles(st.keyStore);
     expect(r).toMatchObject({ backend: "file", moved: false });
     expect(fake.items.size).toBe(0);
-    expect(JSON.parse(readFileSync(join(home, "cli", "keys.json"), "utf8"))).toEqual(keys);
+    expectSameKeys(JSON.parse(readFileSync(join(home, "cli", "keys.json"), "utf8")), keys);
     // Not when keys.json's keys aren't this device's (a damaged file): the item stays.
     const st2 = new CliState(tmpHome());
     const k2 = makeKeys();
@@ -503,7 +514,7 @@ describe("the key store: moves, read-back, fail closed", () => {
       const onDisk = JSON.parse(readFileSync(join(home, "cli", "keys.json"), "utf8")) as Record<string, unknown>;
       expect(onDisk.spk === undefined).toBe(true);
       expect(onDisk.store).toBe("keychain");
-      expect(await new CliState(home).get("keys")).toEqual(keys);
+      expectSameKeys(await new CliState(home).get("keys"), keys);
       expect(keyStoreStatus(home)).toMatchObject({ keys: "keychain", readable: true, problem: expect.stringMatching(/stay in the keychain/) });
     }
     // And with the keychain locked, the write fails instead of falling back to the file.
@@ -537,7 +548,7 @@ describe("the key store: moves, read-back, fail closed", () => {
     // This identity's own one in keys.json is taken.
     writeFileSync(join(home, "cli", "keys.json"), JSON.stringify({ ...sealed, ik: keys.ik }));
     useKeychainForTests(macosKeychain(fake.run, { exists: () => true }));
-    expect(await new CliState(home).get("keys")).toEqual(keys);
+    expectSameKeys(await new CliState(home).get("keys"), keys);
     fake.items.set(key, good);
   });
 
@@ -585,7 +596,7 @@ describe("the key store: moves, read-back, fail closed", () => {
 
     // Through all of it keys.json was never rewritten.
     expect(readFileSync(join(home, "cli", "keys.json"), "utf8")).toBe(sealed);
-    expect(await new CliState(home).get("keys")).toEqual(keys);
+    expectSameKeys(await new CliState(home).get("keys"), keys);
   });
 
   it("new keys on a home that chose the keychain go straight there; a damaged marker stops a write", async () => {
@@ -595,7 +606,7 @@ describe("the key store: moves, read-back, fail closed", () => {
     const keys = makeKeys();
     await st.put("keys", keys);
     expect(JSON.parse(readFileSync(join(home, "cli", "keys.json"), "utf8")).spk === undefined).toBe(true);
-    expect(await st.get("keys")).toEqual(keys);
+    expectSameKeys(await st.get("keys"), keys);
     // Sealed keys stay sealed whatever the marker holds; keys in a file aren't written past a damaged one.
     writeFileSync(markerFile(home), "{not json");
     await st.put("keys", keys);
@@ -676,7 +687,7 @@ describe("through the CLI", () => {
 
     // And back to files.
     expect(await u.ok(["keys", "backend", "file"])).toMatchObject({ backend: "file", moved: true });
-    expect(JSON.parse(readFileSync(join(u.home, "cli", "keys.json"), "utf8"))).toEqual(keysBefore);
+    expectSameKeys(JSON.parse(readFileSync(join(u.home, "cli", "keys.json"), "utf8")), keysBefore);
     expect((await u.ok(["whoami"])).userId).toBe(me.userId);
     expectNoSecretsIn(fake.argv(), secretsOf(keysBefore));
   });
