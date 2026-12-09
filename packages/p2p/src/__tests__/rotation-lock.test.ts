@@ -11,8 +11,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { processStartMs } from "../procstart.js";
-import { rotationLockOf, withRotationLock } from "../rotation-lock.js";
+import { processStartKey, processStartMs } from "../procstart.js";
+import { rotationLockOf, sameLockFile, withRotationLock } from "../rotation-lock.js";
 import { rotateCancel, rotatePlan } from "../rotation.js";
 import type { App } from "../app.js";
 
@@ -57,6 +57,11 @@ describe("#99: rotation lock", () => {
     expect(typeof seen.run).toBe("string");
     expect(typeof seen.at).toBe("number");
     expect(typeof seen.started).toBe("number");
+    if (process.platform === "linux") {
+      expect(typeof seen.ticks).toBe("number");
+      expect(typeof seen.boot).toBe("string");
+      expect(seen.boot).toBe(readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim());
+    }
     const os = processStartMs(process.pid);
     if (os !== undefined) expect(Math.abs((seen.started as number) - os)).toBeLessThan(2500);
     expect(existsSync(file)).toBe(false);
@@ -81,6 +86,35 @@ describe("#99: rotation lock", () => {
     writeFileSync(file, `${JSON.stringify({ pid: process.pid, started: 1, run: "0".repeat(32), at: 1 })}\n`);
     expect(await withRotationLock(h, async () => "ran")).toBe("ran");
     expect(existsSync(file)).toBe(false);
+  });
+
+  it.skipIf(process.platform !== "linux")("a lock whose pid is live is judged by its start key, not its ms start (#104)", async () => {
+    const h = home();
+    const file = rotationLockOf(h);
+    const key = processStartKey(process.pid)!;
+    const ms = processStartMs(process.pid)!;
+    // Live pid, matching key, wrong ms start: the key says it is this process, so the lock is live.
+    writeFileSync(file, `${JSON.stringify({ pid: process.pid, started: 1, ticks: key.ticks, boot: key.bootId, run: "0".repeat(32), at: 1 })}\n`);
+    expect((await errOf(withRotationLock(h, async () => "ran")))?.code).toBe("rotation_in_progress");
+    // Live pid, matching ms start, wrong ticks: the key says it is another process, so taken over.
+    writeFileSync(file, `${JSON.stringify({ pid: process.pid, started: ms, ticks: key.ticks + 1, boot: key.bootId, run: "0".repeat(32), at: 1 })}\n`);
+    expect(await withRotationLock(h, async () => "ran")).toBe("ran");
+    // Live pid, matching ticks, wrong boot id: another boot, so taken over.
+    writeFileSync(file, `${JSON.stringify({ pid: process.pid, started: ms, ticks: key.ticks, boot: "00000000-0000-0000-0000-000000000000", run: "0".repeat(32), at: 1 })}\n`);
+    expect(await withRotationLock(h, async () => "ran")).toBe("ran");
+    expect(existsSync(file)).toBe(false);
+  });
+
+  it("a takeover only removes the lock file it first read (#104)", () => {
+    const before: Parameters<typeof sameLockFile>[0] = { kind: "read", raw: "", mtimeMs: 1000, dev: 7, ino: 9 };
+    expect(sameLockFile(before, { kind: "read", raw: "", mtimeMs: 1000, dev: 7, ino: 9 })).toBe(true);
+    // A fresh run's lock at the same path: the same empty content, another file.
+    expect(sameLockFile(before, { kind: "read", raw: "", mtimeMs: 2000, dev: 7, ino: 10 })).toBe(false);
+    expect(sameLockFile(before, { kind: "read", raw: "", mtimeMs: 1000, dev: 7, ino: 10 })).toBe(false);
+    expect(sameLockFile(before, { kind: "read", raw: "", mtimeMs: 1000, dev: 8, ino: 9 })).toBe(false);
+    // Content that changed, and a lock that is gone meanwhile.
+    expect(sameLockFile(before, { kind: "read", raw: "x", mtimeMs: 1000, dev: 7, ino: 9 })).toBe(false);
+    expect(sameLockFile(before, { kind: "gone" })).toBe(false);
   });
 
   it("a lock from an older build (just a pid) is taken over once that process is gone, and refuses while it runs", async () => {
@@ -178,10 +212,61 @@ describe("#99: rotation lock", () => {
     }
   });
 
+  it("concurrent takeovers of a stale empty lock leave exactly one owner (#104)", async () => {
+    for (let round = 0; round < 10; round++) {
+      const h = home();
+      const file = rotationLockOf(h);
+      writeFileSync(file, "");
+      const old = (Date.now() - 120_000) / 1000;
+      utimesSync(file, old, old);
+      let inside = 0;
+      let most = 0;
+      const run = () =>
+        withRotationLock(h, async () => {
+          inside++;
+          most = Math.max(most, inside);
+          for (let i = 0; i < 5; i++) await tick();
+          inside--;
+          return "ran";
+        }).then(
+          () => "ran",
+          (e: { code?: string }) => e.code,
+        );
+      const results = await Promise.all([run(), run(), run(), run()]);
+      expect(most).toBe(1);
+      expect(results.filter((r) => r === "ran")).toHaveLength(1);
+      expect(results.filter((r) => r !== "ran").every((r) => r === "rotation_in_progress")).toBe(true);
+      // Nothing left behind: no lock, no takeover marker.
+      expect(readdirSync(h)).toEqual([]);
+    }
+  });
+
   it("concurrent takeovers from separate processes leave exactly one owner", async () => {
     const h = home();
     const file = rotationLockOf(h);
     writeFileSync(file, `${JSON.stringify({ pid: await deadPid(), run: "e".repeat(32), at: 1 })}\n`);
+    const logs = home();
+    const log = join(logs, "owners.log");
+    const kids = Array.from({ length: 4 }, () => spawn(process.execPath, [child, h, log], { stdio: ["ignore", "ignore", "inherit"] }));
+    const exits = kids.map((k) => new Promise<number | null>((r) => k.once("exit", r)));
+    // Start barrier: every child is ready before any tries.
+    const deadline = Date.now() + 30_000;
+    while (readdirSync(logs).filter((n) => n.startsWith("owners.log.ready.")).length < kids.length) {
+      if (Date.now() > deadline) throw new Error("children never got ready");
+      await tick();
+    }
+    writeFileSync(`${log}.go`, "");
+    expect(await Promise.all(exits)).toEqual([0, 0, 0, 0]);
+    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["in", "out"]);
+    expect(existsSync(file)).toBe(false);
+  }, 60_000);
+
+  it("concurrent takeovers of a stale empty lock from separate processes leave exactly one owner (#104)", async () => {
+    const h = home();
+    const file = rotationLockOf(h);
+    writeFileSync(file, "");
+    const old = (Date.now() - 120_000) / 1000;
+    utimesSync(file, old, old);
     const logs = home();
     const log = join(logs, "owners.log");
     const kids = Array.from({ length: 4 }, () => spawn(process.execPath, [child, h, log], { stdio: ["ignore", "ignore", "inherit"] }));

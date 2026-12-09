@@ -137,6 +137,15 @@ export interface ReplayClaimant {
   pid: number;
   /** When the holder process started (ms), so a reused pid isn't taken for it (review L-C). */
   started?: number;
+  /**
+   * The holder process's start on Linux, as raw /proc start ticks plus the boot id (#104):
+   * ticks and the boot id never move with the wall clock, so a step (NTP, VM time sync) between
+   * the claim and the liveness check can't make a live holder look like a reused pid. Compared
+   * exactly where both sides carry it; `started` stays as the fallback off Linux and for claims
+   * from older builds.
+   */
+  ticks?: number;
+  boot?: string;
 }
 
 /** Attempts at one envelope before it is recorded as given up (a poison envelope: review M-A). */

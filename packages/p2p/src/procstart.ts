@@ -10,18 +10,94 @@ import { existsSync, readFileSync } from "node:fs";
 
 let bootMs: number | undefined;
 
-function linuxStartMs(pid: number): number | undefined {
-  // Field 22 of /proc/<pid>/stat: start time in clock ticks after boot (USER_HZ, 100 on Linux).
+/**
+ * Field 22 of /proc/<pid>/stat: start time in clock ticks after boot (USER_HZ, 100 on Linux).
+ * Shared by linuxStartMs and processStartKey, so the field parsing lives in one place.
+ */
+function linuxStartTicks(pid: number): number | undefined {
   const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
   const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
   const ticks = Number(fields[19]);
-  if (!Number.isFinite(ticks)) return undefined;
+  return Number.isFinite(ticks) ? ticks : undefined;
+}
+
+function linuxStartMs(pid: number): number | undefined {
+  const ticks = linuxStartTicks(pid);
+  if (ticks === undefined) return undefined;
   if (bootMs === undefined) {
     const m = /^btime (\d+)$/m.exec(readFileSync("/proc/stat", "utf8"));
     if (!m) return undefined;
     bootMs = Number(m[1]) * 1000;
   }
   return bootMs + (ticks / 100) * 1000;
+}
+
+/**
+ * A process start that survives wall-clock steps, on Linux: the raw /proc start ticks plus the
+ * boot id. processStartMs returns btime + ticks, and btime moves when the wall clock is stepped
+ * (NTP, VM time sync), so a step of more than 2.5 s between one run recording its start and
+ * another checking it makes a live process look like a reused pid (#104). Ticks never move with
+ * the clock, and the boot id changes on every boot, so the pair compares exactly.
+ */
+export interface ProcessStartKey {
+  /** /proc/<pid>/stat field 22: start time in clock ticks after boot. */
+  ticks: number;
+  /** /proc/sys/kernel/random/boot_id: one value per boot, so ticks from another boot never match. */
+  bootId: string;
+}
+
+/** The boot id for this boot: read once, it cannot change without a reboot (which ends this process). */
+let cachedBootId: string | undefined;
+let bootIdRead = false;
+
+function linuxBootId(): string | undefined {
+  if (!bootIdRead) {
+    bootIdRead = true;
+    try {
+      const id = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      cachedBootId = id === "" ? undefined : id;
+    } catch {
+      cachedBootId = undefined;
+    }
+  }
+  return cachedBootId;
+}
+
+/** This process's start key on Linux; undefined off Linux, or when /proc can't say. */
+export function processStartKey(pid: number): ProcessStartKey | undefined {
+  if (process.platform !== "linux") return undefined;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  try {
+    const ticks = linuxStartTicks(pid);
+    const bootId = linuxBootId();
+    if (ticks === undefined || bootId === undefined) return undefined;
+    return { ticks, bootId };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A start key as read back from a lock, marker or claim: valid only when both parts are present
+ * and well formed (a hand-written record with a stray `ticks` or `boot` falls back to the ms
+ * comparison instead of deciding anything).
+ */
+export function asStartKey(o: { ticks?: unknown; boot?: unknown } | undefined | null): ProcessStartKey | undefined {
+  if (!o || typeof o.ticks !== "number" || !Number.isSafeInteger(o.ticks) || o.ticks < 0) return undefined;
+  if (typeof o.boot !== "string" || o.boot === "") return undefined;
+  return { ticks: o.ticks, bootId: o.boot };
+}
+
+/**
+ * Whether `pid` is the process that recorded `recorded`: true when the live process's start key
+ * matches it exactly, false when it differs, undefined when either side can't say (off Linux, or
+ * /proc unreadable): the caller then falls back to the wall-clock comparison.
+ */
+export function processStartedAs(pid: number, recorded: ProcessStartKey | undefined): boolean | undefined {
+  if (recorded === undefined) return undefined;
+  const live = processStartKey(pid);
+  if (live === undefined) return undefined;
+  return live.ticks === recorded.ticks && live.bootId === recorded.bootId;
 }
 
 /** ps by absolute path (#99 review): never whatever `ps` comes first on PATH. */

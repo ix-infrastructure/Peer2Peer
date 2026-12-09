@@ -9,7 +9,7 @@
 
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
-import { processStartMs } from "./procstart.js";
+import { processStartMs, processStartKey, processStartedAs, asStartKey } from "./procstart.js";
 import { isTransient } from "./transient.js";
 export { isTransient } from "./transient.js";
 import { decodeEnvelopeV3, jwsHash, P2PError, sanitizePeerText, verifyIncomingV3, type AcceptedMessageV3, type ReplayClaim } from "@peer2peer/core/v3";
@@ -36,6 +36,8 @@ const DUPLICATE = new Set(["replayed-seq", "replayed-nonce"]);
 const HOST = hostname();
 /** When this process started (ms). */
 const STARTED = Math.round(Date.now() - process.uptime() * 1000);
+/** This process's start key (Linux ticks plus boot id, #104), when /proc can say. */
+const SELF_KEY = processStartKey(process.pid);
 /** Start times are compared to the second (ps prints seconds), with room for clock rounding. */
 const START_SLACK_MS = 2500;
 const PROCESS_TOKEN = randomBytes(9).toString("base64url");
@@ -86,6 +88,10 @@ function claimAlive(c: ReplayClaim): boolean | undefined {
   if (c.pid === process.pid && (c.started === undefined || Math.abs(c.started - STARTED) < START_SLACK_MS)) return inFlight.has(c.token);
   if (!pidAlive(c.pid)) return false;
   // review L-C: a pid can be reused; it is the holder only if it started when the holder did.
+  // #104: on Linux the recorded start key (ticks plus boot id) decides exactly, so a wall-clock
+  // step can't make a live holder look like a reused pid; without it, the ms comparison as before.
+  const same = processStartedAs(c.pid, asStartKey(c));
+  if (same !== undefined) return same;
   if (c.started === undefined) return true;
   const started = processStartMs(c.pid);
   return started === undefined ? true : Math.abs(started - c.started) < START_SLACK_MS;
@@ -154,7 +160,7 @@ async function processClaimed(app: App, env: string, relay: string, token: strin
     store: app.store,
     resolveIdentity: (u) => app.discover(u, [relay]),
     onWarning: (m) => app.io.err(`warning: ${sanitizePeerText(m, 300)}`),
-    replayClaim: { claimant: { token, host: HOST, pid: process.pid, started: STARTED }, isAlive: claimAlive, retryable: isTransient },
+    replayClaim: { claimant: { token, host: HOST, pid: process.pid, started: STARTED, ...(SELF_KEY ? { ticks: SELF_KEY.ticks, boot: SELF_KEY.bootId } : {}) }, isAlive: claimAlive, retryable: isTransient },
   });
   // Another process (or another relay's copy here) is applying it right now: not acked, so the
   // relay keeps it until that one acks (or redelivers it, if that one never finishes).
