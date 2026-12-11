@@ -48,8 +48,12 @@ A new optional payload field, signed with the rest of the certificate:
 ```
 
 - **Adding it** doesn't change the device: `did`, `spk` and `kpk` stay the same. It arrives with the device's next certificate (renewal, §2.3).
-- **No rollback.** A receiver that implements this RFC MUST NOT accept a certificate for a `did` with an earlier `iat` than one it already holds for that `did`. That applies to envelope `fcert`s, identity documents and fetched objects alike. Older certificates without `qpkh` stay valid for up to 90 days, and this rule is what stops someone presenting one to strip the key.
-- **The identity document also records it.** The latest hash-chained identity document (§2.5) carries every device's current certificate in `certs`. So a sender that holds the user's latest document knows whether a device has `qpkh`, whatever `fcert` it was last shown.
+- **A certified key is sticky per device.** Once a client has seen a valid certificate with `qpkh` for a `did`, it keeps that `qpkh`, and the matching `qkey`, for as long as the `did` exists. A later certificate without `qpkh` doesn't remove it. Only a new `did`, which comes with rotation or a re-linked device, starts over. A newer certificate with a **different** `qpkh` replaces it.
+  - Why sticky and not "newest certificate wins": a key holder running older software renews certificates without `qpkh` (it rebuilds them from `spk`, `kpk` and `label`), and its renewal is the newest. The device still holds its ML-KEM seed, because its `kpk` didn't change, so sealing to the old `qpkh` stays correct. An older certificate replayed by a relay can't strip the key either.
+  - A newer certificate without `qpkh` replacing one with it is shown as a warning in `p2p doctor`: "an older key holder renewed this device without its post-quantum key; update it".
+  - Certificate ordering stays as it is today (the later `exp` wins, in `store.ts` `putDeviceCert`, `adoptCert` and `currentCerts`). This RFC adds only the sticky `qpkh`.
+- **The identity document also records it.** The hash-chained identity document (§2.5) carries devices' certificates in `certs`. That field is optional today. A key holder that implements this RFC MUST include the certificate of every device that has `qpkh`, so a peer that holds the document learns about the key whatever `fcert` it was last shown.
+- **Upgrade key holders first.** Every key-holding device should run a release with step 1 before any device gets `qpkh`. Otherwise an older key holder keeps renewing without it, which is harmless thanks to the sticky rule, but noisy. `p2p doctor` lists key holders that don't advertise `seal.pq.v1`.
 
 ### 4.2 The `qkey` object (amends §5.6)
 
@@ -60,14 +64,17 @@ The public key travels as its own object, not inside the identity document:
 ```
 
 - It's authentic when `SHA-256(qpk)` equals the `qpkh` in that device's current certificate. It needs no signature of its own, and a relay or cache can't substitute one.
-- **Relays store it** next to the user's identity documents (§5.6), one per device, replaced when the certificate's `qpkh` changes. Clients fetch and cache it with the identity document. A relay that doesn't implement this RFC doesn't store it, so senders also accept it from any of the user's other relays, or in a `sync`, or in the envelope described next.
-- **It also rides along once:** a device includes its `qkey` in the plaintext of its first status (§4.3) to each peer device after `qpkh` appears. This covers relays that can't store it.
+- **Relays store it** next to the user's identity documents (§5.6), one per device. A relay that implements this RFC advertises `qkey` storage in `/.well-known/p2p-relay.json`. It accepts a `qkey` only:
+  - over the authenticated connection of the device it names (§5.2), and
+  - when `SHA-256(qpk)` equals the `qpkh` in that device's certificate, in the user's latest identity document the relay holds.
+  A third party therefore can't overwrite a device's `qkey`. Clients fetch and cache `qkey`s with identity documents, from any of the user's relays.
+- **It also rides along in envelopes.** Older relays don't store `qkey`s, and some peers never exchange statuses. So a device attaches its `qkey` to the plaintext of envelopes of **any** kind to each peer device: the first one after its `qpkh` appears, then at most once a day, until that peer device sends it a hybrid envelope (which proves the peer holds the key), or for 30 days.
 - **Size:** about 1.6 KB as a JSON object, stored once per device. It no longer touches the 16 KiB identity-document cap, the invite cap or the link-response cap (section 13 explains why the earlier draft's placement didn't fit).
 
 ### 4.3 Getting a key certified (amends §2.2)
 
-- **A key-holding device** generates its own key and certifies its own `qpkh` at its next renewal.
-- **A device that doesn't hold the identity key** generates its key and sends `qpkh` to a key-holding device in a `sync` (§4.3, own devices only, end-to-end encrypted). That device adds it at the next renewal it signs. Until then, the device has no `qpkh`, and senders seal classically to it, as today.
+- **A key-holding device** generates its own key and re-certifies itself with `qpkh` within a day, without waiting for the usual renewal window (§2.3 renews only within 30 days of expiry, which could take about 60 days).
+- **A device that doesn't hold the identity key** generates its key and sends `qpkh` to a key-holding device in a `sync` (§4.3, own devices only, end-to-end encrypted). That device re-certifies it the next time it's online, also early. Until then, the device has no `qpkh`, and senders seal classically to it, as today.
 - **Revocation and rotation (§2.8):** a revoked device's seed is erased with its other keys. Rotation makes a new ML-KEM key with the new `kpk`, and the old seed is erased once the rotation completes.
 - **Keychain layout:** the device's keychain entry (the fixed `seed || x25519` layout of review C12) gets a versioned layout that appends the 64-byte ML-KEM seed. The file backend does the same. Old layouts still load.
 
@@ -96,19 +103,25 @@ There are two capabilities, advertised in status `caps` and in the identity docu
 | `seal.pq.v1` | this device can **open** hybrid envelopes | step 1 |
 | `seal.pq.send.v1` | this device **always seals** hybrid to devices that have `qpkh` and advertise `seal.pq.v1` | step 2 |
 
-- **Sealing.** A sender seals hybrid to a device whose current certificate has `qpkh` and which advertises `seal.pq.v1`, once it holds a matching `qkey`. A sender that advertises `seal.pq.send.v1` MUST NOT seal classically to such a device.
-- **If no matching `qkey` can be had yet:** the message waits in the sender's outbox for up to 24 hours while it keeps fetching (other relays, the next status). It isn't sent classically and isn't dropped silently. After 24 hours, the sender reports it undelivered, with the reason. This keeps a relay that withholds `qkey`s from forcing a downgrade, at the price of a delay.
-- **Enforcement at the receiver.** A receiver with `qpkh` refuses, as `bad-seal`, a classical envelope only when **all** of these hold:
+- **Sealing.** A sender seals hybrid to a device that has a sticky `qpkh` (4.1) and advertises `seal.pq.v1`, once it holds a matching `qkey`. A step-1 sender that has no matching `qkey` yet seals classically, as today.
+- **A sender that advertises `seal.pq.send.v1`** MUST NOT seal classically to such a device. If it has no matching `qkey` yet:
+  - **when every one of the recipient's relays advertises `qkey` storage,** the message waits in the outbox for up to 24 hours while the sender keeps fetching. After that, it's reported undelivered with the reason. It isn't sent classically, so a relay that withholds `qkey`s can only delay, not downgrade;
+  - **otherwise** (a relay that can't store `qkey`s), it seals classically, and the receiver doesn't enforce (condition 3 below).
+  A waiting message is sealed when it's sent: `ts` and `seq` are assigned then, not when it was queued, so it isn't refused by the replay window (§4.4).
+- **Enforcement at the receiver.** A receiver refuses a classical envelope, as `bad-seal`, only when **all** of these hold:
   1. the sending device advertises `seal.pq.send.v1` in the sender's latest identity document;
-  2. the envelope's `ts` is more than 24 hours 10 minutes after the `iat` of the receiver's first certificate with `qpkh` (24 hours is the longest a message waits in an outbox; 10 minutes is the identity-document refresh);
-  3. the receiver advertised `seal.pq.v1` before that time, which it records locally.
-  A step-1 sender never advertises `seal.pq.send.v1`, so step-1 and step-2 clients interoperate. A step-2 sender's own classical envelopes are refused after the grace period, so an attacker can't pass off a classical envelope as theirs.
+  2. the envelope's `ts` is more than 24 hours 10 minutes after the `iat` of the receiver's **published** identity-document version that first lists both `seal.pq.v1` in the device's `dinfo` and a certificate with `qpkh` for it. That measures the grace period from when senders could first know, not from when the device knew. A device whose key holder was offline for days doesn't start the clock until it publishes;
+  3. every one of the receiver's relays advertises `qkey` storage.
+- **Interoperation:** a step-1 sender never advertises `seal.pq.send.v1`, so step-1 and step-2 clients interoperate. A step-2 sender's own classical envelopes are refused after the grace period, so an attacker can't pass off a classical envelope as theirs.
 
 ## 6. Linking (amends §2.4, §5.7)
 
 The link response can carry `ik_secret`, so it gets the same protection. Older devices refuse a link request with any extra field, so support has to be known **before** the request is sent:
 
-- **The link code says so.** A device that implements this RFC shows `p2p-link+pq:<b32(s)>@<relay>` instead of `p2p-link:`. An older device can't parse the new prefix and says so, and the user links the old way.
+- **The link code says so.** A device that implements this RFC shows `p2p-link+pq:<b32(s)>@<relay>` instead of `p2p-link:`.
+  - An older device rejects the prefix before any network I/O. It says "not a link code", which is misleading but safe. `p2p link start --classical` shows an old-style code for linking such a device.
+  - Clients that implement this RFC recognise any unknown `p2p-link+…:` prefix and say "this code needs a newer Peer2Peer", so the next extension fails clearly.
+  - **Rotation (§2.8)** sends link codes to the user's other devices in a `sync`. It uses a `+pq` code only for devices that advertise `seal.pq.v1`, and a classical code for the rest.
 - **The new device's request** to a `+pq` code adds two fields:
   - `xq`, an ephemeral ML-KEM-768 encapsulation key for this link only, erased afterwards;
   - `qpkh`, the hash of the new device's own long-term ML-KEM key, so the existing device certifies it in the first certificate.
@@ -221,3 +234,20 @@ The proposal is to track this as a separate RFC: hybrid Ed25519 + ML-DSA-65 for 
 - **M2:** the draft contradicted itself on a mismatched key. The `qkey`-versus-`qpkh` rule is now the only one.
 - **M3:** key delivery for devices that don't hold the identity key, the keychain layout, and erasure were unspecified. Now specified (4.3).
 - **Lows:** sizes, section numbers, the link `ikm` order and AAD prefix, the JWS-header `crit` clarification, and constant-time decapsulation.
+
+**Second security review (2026-12-11):** C1 and C2 were confirmed fixed, and H3 for the code path.
+- **H1 (sender lag):** the grace period now runs from the receiver's **published** identity-document version that first shows the cap and `qpkh`.
+- **H2:** an older key holder's renewal would strip `qpkh`, and newest-certificate-wins would lock that in. Now `qpkh` is sticky per `did`; there's a doctor warning, and key holders should upgrade first (4.1).
+- **H3:** with older relays that can't store `qkey`, messages could become permanently undeliverable.
+  - `qkey` now rides along in envelopes of any kind until the peer proves it has it.
+  - A step-2 sender waits only when the recipient's relays store `qkey`s.
+  - Receivers enforce only when all their relays do.
+- **Mediums:**
+  - Relay intake of `qkey` is now authenticated and checked against `qpkh`.
+  - Rotation uses classical codes for older devices.
+  - Re-certification happens early.
+  - Ordering by `iat` was dropped in favour of the sticky rule, so `store.ts` keeps its order.
+- **Lows:**
+  - Step-1 senders don't wait.
+  - `ts` and `seq` are assigned at sealing.
+  - `certs` is required for devices with `qpkh`.
