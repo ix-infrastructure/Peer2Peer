@@ -12998,7 +12998,7 @@ async function moveKeysToFiles(store2) {
   });
 }
 async function finishPendingMove(store2) {
-  await sweepWipeLeftovers(store2.home);
+  if (wipeLeftovers(store2.home).length > 0) await store2.withLock(() => sweepWipeLeftovers(store2.home));
   let backend;
   try {
     backend = configuredBackend(store2.home);

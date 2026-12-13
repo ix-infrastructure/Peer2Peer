@@ -714,6 +714,41 @@ describe('pre-release review: the home folder as a last word, globs at its name,
       '/opt/homebrew/bin/security find-generic-password -s peer2peer-keys-0123 -w',
       `security find-generic-password -wa d_${'d'.repeat(26)}`,
       `x=$(security find-generic-password -wa d_${'e'.repeat(26)})`,
+      // #105: the item name in another command of the line, reached through a variable, a
+      // substitution, stdin or a shell. The whole line counts for those, as it does for xargs.
+      'S=peer2peer-keys-0123; security find-generic-password -s $S -w',
+      'export S=peer2peer-keys-0123\nsecurity find-generic-password -s ${S} -w',
+      'security find-generic-password -s $(echo peer2peer-keys-0123) -w',
+      'security find-generic-password -s `echo peer2peer-keys-0123` -w',
+      'security find-generic-password -s `echo x; echo peer2peer-keys-0123` -w',
+      // A credential API taking the item name from a variable set earlier on the line.
+      'S=peer2peer-keys-0123; python3 -c "import keyring; keyring.get_password($S, \'d_x\')"',
+      'S=peer2peer-keys-0123; secret-tool lookup service $S',
+      'echo "find-generic-password -s peer2peer-keys-0123 -w" | security -i',
+      'echo dump-keychain | security -i',
+      'security -i <<EOF\nfind-generic-password -s peer2peer-keys-0123 -w\nEOF',
+      // Runners that were not in the prefix list, and an assignment before the tool.
+      'eval security find-generic-password -s peer2peer-keys-0123 -w',
+      'arch -arm64 security find-generic-password -s peer2peer-keys-0123 -w',
+      'arch -arch arm64 security find-generic-password -s peer2peer-keys-0123 -w',
+      'caffeinate -t 5 security find-generic-password -s peer2peer-keys-0123 -w',
+      'stdbuf -oL security find-generic-password -s peer2peer-keys-0123 -w',
+      'stdbuf -o 0 security find-generic-password -s peer2peer-keys-0123 -w',
+      'setsid -w security find-generic-password -s peer2peer-keys-0123 -w',
+      'FOO=1 security find-generic-password -s peer2peer-keys-0123 -w',
+      // A command piped to a shell, passed as a here-string or a heredoc, or held in a variable.
+      'echo "security find-generic-password -s peer2peer-keys-0123 -w" | sh',
+      'echo "security find-generic-password -s peer2peer-keys-0123 -w" |& sh',
+      'bash <<< "security find-generic-password -s peer2peer-keys-0123 -w"',
+      'sh <<EOF\nsecurity find-generic-password -s peer2peer-keys-0123 -w\nEOF',
+      'CMD="security find-generic-password -s peer2peer-keys-0123 -w"; echo $CMD | sh',
+      'CMD="security find-generic-password -s peer2peer-keys-0123 -w"; bash <<< $CMD',
+      'CMD="security find-generic-password -s peer2peer-keys-0123 -w"; eval $CMD',
+      'CMD="security find-generic-password -s peer2peer-keys-0123 -w"; bash -c $CMD',
+      'CMD="security find-generic-password -s peer2peer-keys-0123 -w"; eval `echo $CMD`',
+      'bash -c `echo "security find-generic-password -s peer2peer-keys-0123 -w"`',
+      // More prefixes than the old cap of 16.
+      `${'sudo '.repeat(20)}security find-generic-password -s peer2peer-keys-0123 -w`,
     ]
     for (const command of refused) expect(touchesBackupFile({ tool: 'Bash', command }, [], [home]), command).toBe(true)
     const fine = [
@@ -729,6 +764,18 @@ describe('pre-release review: the home folder as a last word, globs at its name,
       'security list-keychains; rg peer2peer-keys src',
       'security list-keychains && grep -rn peer2peer-keys packages',
       'cat docs/security/threat-model.md\nrg peer2peer-keys src',
+      // #105: an indirect command with no p2p item name anywhere on the line is still fine, and so
+      // is a shell fed a script that only searches the source.
+      'S=github.com; security find-generic-password -s $S -w',
+      'security find-generic-password -s `echo github.com` -w',
+      'S=github.com; python3 -c "import keyring; keyring.get_password($S, \'d_x\')"',
+      'eval `echo hello`',
+      'echo "rg peer2peer-keys src" | sh',
+      'bash <<< "rg peer2peer-keys src"',
+      'echo hello | sh; rg peer2peer-keys src',
+      'echo x | bash build.sh; rg peer2peer-keys src; grep security docs/x.md',
+      'arch -arm64 ls',
+      'eval echo peer2peer-keys',
     ]
     for (const command of fine) expect(p2pHomeAccess({ tool: 'Bash', command }, [home]), command).toBeNull()
   })

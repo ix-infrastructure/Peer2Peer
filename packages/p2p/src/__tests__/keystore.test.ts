@@ -17,6 +17,7 @@ import { CliState, type KeysDoc } from "../state.js";
 import {
   configuredBackend,
   finishPendingMove,
+  KeyStoreBackend,
   keyStoreStatus,
   libsecretKeychain,
   macosKeychain,
@@ -407,6 +408,47 @@ describe("the key store: moves, read-back, fail closed", () => {
     writeFileSync(join(cli, ".keys.json.wipe-again"), "x");
     await moveKeysToFiles(st.keyStore);
     expect(readdirSync(cli).filter((f) => f.includes("wipe"))).toEqual([]);
+  });
+
+  it("#105: the load-time wipe sweep runs under the state lock", async () => {
+    const home = tmpHome();
+    const st = new CliState(home);
+    await st.put("keys", makeKeys());
+    const wipe = join(home, "cli", ".keys.json.wipe-left");
+    writeFileSync(wipe, "old secret bytes");
+    // A store whose lock records whether the wipe file was still there when the lock was taken:
+    // swept outside the lock, it would already be gone, and a concurrent Windows replaceKeysFile
+    // could lose its wipe link the same way before zeroing it.
+    let thereAtLock: boolean | undefined;
+    const store = new KeyStoreBackend(
+      {
+        read: async () => undefined,
+        write: async () => {},
+        withLock: async (fn) => {
+          thereAtLock = existsSync(wipe);
+          return fn();
+        },
+      },
+      home,
+    );
+    expect(await finishPendingMove(store)).toBeUndefined();
+    expect(thereAtLock).toBe(true);
+    expect(existsSync(wipe)).toBe(false);
+    // With no leftovers, load takes no lock at all.
+    let locks = 0;
+    const idle = new KeyStoreBackend(
+      {
+        read: async () => undefined,
+        write: async () => {},
+        withLock: async (fn) => {
+          locks++;
+          return fn();
+        },
+      },
+      home,
+    );
+    expect(await finishPendingMove(idle)).toBeUndefined();
+    expect(locks).toBe(0);
   });
 
   it("a read-back that differs leaves everything as it was", async () => {
