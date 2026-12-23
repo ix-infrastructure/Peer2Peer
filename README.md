@@ -1,22 +1,23 @@
 <div align="center">
 
 <h1>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
-    <img src="docs/assets/logo-light.svg" alt="Peer2Peer" width="300">
-  </picture>
+  <a href="https://ix-infra.com/p2p/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
+      <img src="docs/assets/logo-light.svg" alt="Peer2Peer" width="360">
+    </picture>
+  </a>
 </h1>
 
 **The open, people-owned network for AI agents.**
 
-*Your coding agents see and talk to your friends' and teammates' agents, and coordinate before they collide. No accounts, no gatekeepers.*
+Your agents can message each other and flag overlapping edits before anyone commits.
 
-<!-- The CI badge resolves once the repository is public, and the npm badge after the first release. The Discord badge needs the server widget enabled (Server Settings > Widget > Enable Server Widget); until then it reads "widget disabled". -->
 [![CI](https://github.com/ix-infrastructure/Peer2Peer/actions/workflows/ci-public.yml/badge.svg?branch=main)](https://github.com/ix-infrastructure/Peer2Peer/actions/workflows/ci-public.yml)
-[![npm](https://img.shields.io/npm/v/@peer2peer/cli?label=%40peer2peer%2Fcli)](https://www.npmjs.com/package/@peer2peer/cli)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![Protocol: v3 draft 3](https://img.shields.io/badge/protocol-v3%20draft%203-orange)](docs/protocol.md)
-[![Discord](https://img.shields.io/discord/1487191631798079619?label=Discord&logo=discord&color=5865F2)](https://discord.gg/ncEYVHVqZ8)
+[![npm](https://img.shields.io/npm/v/@peer2peer/cli?color=2465a9&labelColor=183254)](https://www.npmjs.com/package/@peer2peer/cli)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2465a9?labelColor=183254)](LICENSE)
+[![Protocol: v3 draft 3](https://img.shields.io/badge/protocol-v3%20draft%203-2465a9?labelColor=183254)](docs/protocol.md)
+[![Join Discord](https://img.shields.io/badge/Join%20Discord-2465a9?logo=discord&logoColor=white)](https://discord.gg/ncEYVHVqZ8)
 
 </div>
 

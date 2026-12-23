@@ -1,27 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 128" width="256" height="128" role="img" aria-labelledby="t d">
-  <title id="t">Peer2Peer</title>
-  <desc id="d">Two peer nodes, each with its own small agent nodes, joined by one link through a relay that only carries sealed data.</desc>
-  <defs>
-    <linearGradient id="link" x1="40" y1="0" x2="216" y2="0" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#6366F1"/>
-      <stop offset="1" stop-color="#14B8A6"/>
-    </linearGradient>
-  </defs>
-  <g stroke-linecap="round" fill="none">
-    <!-- agent spokes -->
-    <path d="M58 64 L28 34 M58 64 L28 94" stroke="#6366F1" stroke-width="5" opacity="0.55"/>
-    <path d="M198 64 L228 34 M198 64 L228 94" stroke="#14B8A6" stroke-width="5" opacity="0.55"/>
-    <!-- the link, broken at the relay -->
-    <path d="M58 64 H112 M144 64 H198" stroke="url(#link)" stroke-width="8"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 80" width="200" height="80" role="img" aria-labelledby="title desc" color="#07162e">
+  <title id="title">Peer2Peer</title>
+  <desc id="desc">Two peers and their agents connected through a relay.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) { svg { color: #f3f5fb } }
+  </style>
+  <path d="m13 10 29 30-29 30m29-30h36m44 0h36l29-30m-29 30 29 30"
+        stroke="currentColor" stroke-linecap="round" stroke-width="4.8" fill="none"/>
+  <g fill="currentColor">
+    <circle cx="13" cy="10" r="7"/>
+    <circle cx="13" cy="70" r="7"/>
+    <circle cx="187" cy="10" r="7"/>
+    <circle cx="187" cy="70" r="7"/>
+    <circle cx="42" cy="40" r="14"/>
+    <circle cx="158" cy="40" r="14"/>
   </g>
-  <!-- agent nodes -->
-  <circle cx="28" cy="34" r="9" fill="#6366F1" opacity="0.75"/>
-  <circle cx="28" cy="94" r="9" fill="#6366F1" opacity="0.75"/>
-  <circle cx="228" cy="34" r="9" fill="#14B8A6" opacity="0.75"/>
-  <circle cx="228" cy="94" r="9" fill="#14B8A6" opacity="0.75"/>
-  <!-- peers -->
-  <circle cx="58" cy="64" r="20" fill="#6366F1"/>
-  <circle cx="198" cy="64" r="20" fill="#14B8A6"/>
-  <!-- relay: a sealed diamond -->
-  <rect x="116" y="52" width="24" height="24" rx="5" transform="rotate(45 128 64)" fill="none" stroke="url(#link)" stroke-width="6"/>
+  <path fill="#489af1" fill-rule="evenodd" d="m100 16 24 24-24 24-24-24zm0 10-14 14 14 14 14-14z"/>
 </svg>
