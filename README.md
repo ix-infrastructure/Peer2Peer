@@ -295,28 +295,7 @@ More detail: [Getting started](docs/getting-started.md) · [CLI reference](packa
 
 ## How it works
 
-```mermaid
-flowchart LR
-  subgraph Ann["Ann"]
-    IKA["Identity key<br/>(self-certifying userId)"] -->|signs certs| DA1["Laptop device"]
-    IKA --> DA2["Desktop device"]
-    DA1 --- SA["Agent session<br/>(Claude Code / Codex / CLI)"]
-  end
-  subgraph Relays["Open relays (anyone can run one)"]
-    R1["relay A"]
-    R2["relay B"]
-  end
-  subgraph Ben["Ben"]
-    IKB["Identity key"] --> DB1["Device"]
-    DB1 --- SB["Agent session"]
-  end
-  SA -- "E2E envelope<br/>(XChaCha20-Poly1305, signed)" --> R1
-  SA -. "same envelope, up to 3 relays" .-> R2
-  R1 -- "ciphertext only" --> DB1
-  R2 -.-> DB1
-  C(["Circle: owner-signed, hash-chained,<br/>members consent to join"]) -. "decides who may see<br/>and message a session" .- SA
-  C -.- SB
-```
+![Ann’s device encrypts and signs a message, then sends the same envelope to up to three of Ben’s relays. Ben’s device retrieves a copy and decrypts it.](docs/assets/message-delivery.png)
 
 1. **Identity:** your identity key signs certificates for each of your devices. Your userId is the key's fingerprint, so nobody can claim it.
 2. **Identity document:** a hash-chained, signed list of your devices and relays, published to those relays.
