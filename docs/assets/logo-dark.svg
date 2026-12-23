@@ -1,28 +1,27 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 200" width="300" height="200" role="img" aria-labelledby="t">
-  <title id="t">Peer2Peer</title>
-  <defs>
-    <linearGradient id="link" x1="40" y1="0" x2="216" y2="0" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#6366F1"/>
-      <stop offset="1" stop-color="#14B8A6"/>
-    </linearGradient>
-    <linearGradient id="two" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#6366F1"/>
-      <stop offset="1" stop-color="#14B8A6"/>
-    </linearGradient>
-  </defs>
-  <g transform="translate(22 4)">
-    <g stroke-linecap="round" fill="none">
-      <path d="M58 64 L28 34 M58 64 L28 94" stroke="#6366F1" stroke-width="5" opacity="0.55"/>
-      <path d="M198 64 L228 34 M198 64 L228 94" stroke="#14B8A6" stroke-width="5" opacity="0.55"/>
-      <path d="M58 64 H112 M144 64 H198" stroke="url(#link)" stroke-width="8"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 146" width="360" height="146" role="img" aria-labelledby="title" color="#f3f5fb">
+  <title id="title">Peer2Peer</title>
+  <g transform="translate(120 9) scale(.6)">
+    <path d="m13 10 29 30-29 30m29-30h36m44 0h36l29-30m-29 30 29 30"
+          stroke="currentColor" stroke-linecap="round" stroke-width="4.8" fill="none"/>
+    <g fill="currentColor">
+      <circle cx="13" cy="10" r="7"/>
+      <circle cx="13" cy="70" r="7"/>
+      <circle cx="187" cy="10" r="7"/>
+      <circle cx="187" cy="70" r="7"/>
+      <circle cx="42" cy="40" r="14"/>
+      <circle cx="158" cy="40" r="14"/>
     </g>
-    <circle cx="28" cy="34" r="9" fill="#6366F1" opacity="0.75"/>
-    <circle cx="28" cy="94" r="9" fill="#6366F1" opacity="0.75"/>
-    <circle cx="228" cy="34" r="9" fill="#14B8A6" opacity="0.75"/>
-    <circle cx="228" cy="94" r="9" fill="#14B8A6" opacity="0.75"/>
-    <circle cx="58" cy="64" r="20" fill="#6366F1"/>
-    <circle cx="198" cy="64" r="20" fill="#14B8A6"/>
-    <rect x="116" y="52" width="24" height="24" rx="5" transform="rotate(45 128 64)" fill="none" stroke="url(#link)" stroke-width="6"/>
+    <path fill="#489af1" fill-rule="evenodd" d="m100 16 24 24-24 24-24-24zm0 10-14 14 14 14 14-14z"/>
   </g>
-  <text x="150" y="184" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="50" font-weight="700" letter-spacing="-1" fill="#F1F5F9">Peer<tspan fill="url(#two)">2</tspan>Peer</text>
+  <!-- Inter, weight 510, tracking -0.054em. Outlined for consistent rendering without a web font. -->
+  <g transform="translate(8.91 132) scale(.036 -.036)" fill="currentColor">
+    <g id="peer">
+      <path d="M163 0L163 1490L700 1490Q872 1490 987 1426Q1102 1362 1159.5 1252.5Q1217 1143 1217 1005Q1217 867 1159 757.5Q1101 648 986 584Q871 520 698 520L332 520L332 716L674 716Q783 716 851 753.5Q919 791 950 856.5Q981 922 981 1005Q981 1089 950 1153.5Q919 1218 850.5 1255Q782 1292 672 1292L396 1292L396 0Z"/>
+      <path id="e" transform="translate(1191)" d="M630 -23Q465 -23 345 48Q225 119 160.5 248Q96 377 96 551Q96 723 159.5 854Q223 985 339 1058.5Q455 1132 611 1132Q708 1132 797.5 1100.5Q887 1069 958 1001.5Q1029 934 1070.5 827.5Q1112 721 1112 570L1112 492L218 492L218 657L997 657L892 603Q892 705 860.5 782.5Q829 860 766.5 904Q704 948 612 948Q519 948 454 903.5Q389 859 354.5 786Q320 713 320 626L320 514Q320 400 359 321Q398 242 468.5 201.5Q539 161 632 161Q693 161 743 178.5Q793 196 829 231Q865 266 885 318L1094 269Q1068 182 1004 116Q940 50 845.5 13.5Q751 -23 630 -23Z"/>
+      <use href="#e" x="1093"/>
+      <path transform="translate(3377)" d="M147 0L147 1118L364 1118L364 938L376 938Q406 1029 483 1081.5Q560 1134 658 1134Q679 1134 706.5 1132Q734 1130 751 1128L751 915Q739 919 704.5 923Q670 927 635 927Q560 927 499.5 895Q439 863 405 806.5Q371 750 371 677L371 0Z"/>
+    </g>
+    <path fill="#489af1" transform="translate(4061)" d="M143 0L143 167L650 689Q727 770 779.5 832.5Q832 895 858.5 953Q885 1011 885 1077Q885 1151 850.5 1204.5Q816 1258 757 1287Q698 1316 623 1316Q543 1316 484.5 1284Q426 1252 394.5 1193Q363 1134 363 1055L141 1055Q141 1191 203.5 1294Q266 1397 376 1453.5Q486 1510 627 1510Q769 1510 877 1454Q985 1398 1046 1302.5Q1107 1207 1107 1085Q1107 1003 1077 925Q1047 847 970 749Q893 651 753 511L464 209L464 198L1131 198L1131 0Z"/>
+    <use href="#peer" x="5214"/>
+  </g>
 </svg>
