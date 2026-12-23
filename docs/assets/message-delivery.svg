@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 310" width="720" height="310" role="img" aria-labelledby="title desc">
+  <title id="title">How a Peer2Peer message reaches Ben</title>
+  <desc id="desc">Ann’s device sends the same signed, encrypted envelope to up to three of Ben’s relays in parallel. Ben’s device retrieves a copy and decrypts it.</desc>
+  <!-- Export at 2x as message-delivery.png for Markdown readers without Mermaid or SVG support. -->
+  <defs>
+    <g id="peer" fill="#f3f5fb">
+      <path d="M74 66l46 48-46 48" fill="none" stroke="#f3f5fb" stroke-linecap="round" stroke-width="6"/>
+      <circle cx="74" cy="66" r="10"/>
+      <circle cx="74" cy="162" r="10"/>
+      <circle cx="120" cy="114" r="21"/>
+    </g>
+    <path id="relay" fill="#489af1" fill-rule="evenodd" d="M360 90l24 24-24 24-24-24z M360 100l14 14-14 14-14-14z"/>
+    <path id="arrow" d="M-9-10 1 0-9 10" stroke="#f3f5fb" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  </defs>
+
+  <rect width="720" height="310" rx="22" fill="#0b1d3a"/>
+  <g fill="none" stroke-width="4">
+    <path stroke="#6788b6" d="M193 114C253 114 235 51 294 51H339 M381 51H426C485 51 467 114 527 114
+                           M193 114C253 114 235 177 294 177H339 M381 177H426C485 177 467 114 527 114"/>
+    <path stroke="#afc8eb" d="M120 114H339 M381 114H600"/>
+  </g>
+  <use href="#peer"/>
+  <use href="#peer" transform="translate(720 0) scale(-1 1)"/>
+  <use href="#arrow" x="186" y="114"/>
+  <use href="#arrow" x="544" y="114"/>
+  <use href="#relay" y="-63"/>
+  <use href="#relay"/>
+  <use href="#relay" y="63"/>
+
+  <g text-anchor="middle" font-family="Inter, Arial, sans-serif">
+    <g fill="#f3f5fb" font-size="30" font-weight="600" letter-spacing="-1">
+      <text x="120" y="242">Ann’s device</text>
+      <text x="360" y="242">Up to 3 relays</text>
+      <text x="600" y="242">Ben’s device</text>
+    </g>
+    <g fill="#c2cee3" font-size="27" letter-spacing="-.5">
+      <text x="120" y="279">Encrypts</text>
+      <text x="360" y="279">Store copies</text>
+      <text x="600" y="279">Decrypts</text>
+    </g>
+  </g>
+</svg>
