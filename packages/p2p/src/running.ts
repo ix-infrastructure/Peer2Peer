@@ -14,7 +14,7 @@ import { readFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { App } from "./app.js";
-import { processStartMs } from "./procstart.js";
+import { processStartMs, processStartKey, processStartedAs, asStartKey } from "./procstart.js";
 import { SID_RE } from "./sessions.js";
 
 const STARTED = Math.round(Date.now() - process.uptime() * 1000);
@@ -29,7 +29,8 @@ const markerPath = (app: App, sid: string) => {
 
 export async function markRunning(app: App, sid: string): Promise<void> {
   await mkdir(join(app.home, "cursors"), { recursive: true, mode: 0o700 });
-  await writeFile(markerPath(app, sid), JSON.stringify({ pid: process.pid, started: STARTED }), { mode: 0o600 });
+  const key = processStartKey(process.pid);
+  await writeFile(markerPath(app, sid), JSON.stringify({ pid: process.pid, started: STARTED, ...(key ? { ticks: key.ticks, boot: key.bootId } : {}) }), { mode: 0o600 });
 }
 
 export async function unmarkRunning(app: App, sid: string): Promise<void> {
@@ -54,7 +55,7 @@ function alive(pid: number): boolean {
 export function sessionEnded(app: App, sid: string): boolean {
   if (!SID_RE.test(sid) || sid === "." || sid === "..") return false;
   if (app.watching === sid) return false;
-  let m: { pid?: unknown; started?: unknown; ended?: unknown };
+  let m: { pid?: unknown; started?: unknown; ticks?: unknown; boot?: unknown; ended?: unknown };
   try {
     m = JSON.parse(readFileSync(markerPath(app, sid), "utf8")) as typeof m;
   } catch {
@@ -65,6 +66,10 @@ export function sessionEnded(app: App, sid: string): boolean {
   if (m.pid === process.pid) return false;
   if (!alive(m.pid)) return true;
   if (typeof m.started !== "number") return false;
+  // #104: on Linux the recorded start key (ticks plus boot id) decides exactly, so a wall-clock
+  // step can't make a live watch look like a reused pid; without it, the ms comparison as before.
+  const same = processStartedAs(m.pid, asStartKey(m));
+  if (same !== undefined) return !same;
   const started = processStartMs(m.pid);
   return started !== undefined && Math.abs(started - m.started) >= START_SLACK_MS;
 }

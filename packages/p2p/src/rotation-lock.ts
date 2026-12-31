@@ -7,7 +7,7 @@ import { constants } from "node:fs";
 import { open, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CliError } from "./errors.js";
-import { processStartMs } from "./procstart.js";
+import { processStartMs, processStartKey, processStartedAs, asStartKey } from "./procstart.js";
 
 /** #91 review: where a running rotation step records who it is (one run per home at a time). */
 export const rotationLockOf = (home: string) => join(home, "rotation.lock");
@@ -24,9 +24,30 @@ const MARKER_RE = /^rotation\.lock\.[0-9a-f]{32}\.takeover$/;
 interface LockRecord {
   pid: number;
   started?: number;
+  /** Linux start ticks plus boot id (#104): compares exactly across wall-clock steps. */
+  ticks?: number;
+  boot?: string;
 }
 
-type LockRead = { kind: "gone" } | { kind: "read"; raw: string; mtimeMs: number };
+type LockRead = { kind: "gone" } | { kind: "read"; raw: string; mtimeMs: number; dev: number; ino: number };
+
+/**
+ * Whether the lock read now is the same file read before (#104: content alone can't tell a stale
+ * empty lock from a fresh run's lock, which is also empty between its exclusive create and its
+ * write; a taker that only compares content can remove the fresh run's lock, leaving two owners).
+ * Same content, device, inode and mtime: a new file at the path has a new inode, and a rewritten
+ * one a new mtime, so either stops the takeover removing a lock it never read.
+ */
+export function sameLockFile(before: LockRead, now: LockRead): boolean {
+  return (
+    before.kind === "read" &&
+    now.kind === "read" &&
+    now.raw === before.raw &&
+    now.dev === before.dev &&
+    now.ino === before.ino &&
+    now.mtimeMs === before.mtimeMs
+  );
+}
 
 /**
  * Reads the lock file without following a symbolic link or blocking on a FIFO (#99 review, as sandbox.ts
@@ -52,7 +73,7 @@ async function readLock(file: string): Promise<LockRead> {
       n += bytesRead;
       if (n > MAX_LOCK_BYTES) throw lockError(file, `${file} is larger than a rotation lock`);
     }
-    return { kind: "read", raw: buf.subarray(0, n).toString("utf8"), mtimeMs: st.mtimeMs };
+    return { kind: "read", raw: buf.subarray(0, n).toString("utf8"), mtimeMs: st.mtimeMs, dev: st.dev, ino: st.ino };
   } finally {
     await fh.close();
   }
@@ -68,7 +89,12 @@ function parseLock(raw: string): LockRecord | undefined {
   try {
     const o = JSON.parse(t) as Record<string, unknown> | null;
     if (!o || typeof o !== "object" || typeof o.pid !== "number" || !Number.isSafeInteger(o.pid) || o.pid <= 0) return undefined;
-    return { pid: o.pid, ...(typeof o.started === "number" && Number.isFinite(o.started) ? { started: o.started } : {}) };
+    const key = asStartKey(o);
+    return {
+      pid: o.pid,
+      ...(typeof o.started === "number" && Number.isFinite(o.started) ? { started: o.started } : {}),
+      ...(key ? { ticks: key.ticks, boot: key.bootId } : {}),
+    };
   } catch {
     return undefined;
   }
@@ -85,12 +111,15 @@ function running(pid: number): boolean {
 
 /**
  * Whether the run that wrote `rec` may still be running. A process with its pid must exist; when the lock records
- * the process's start time and the OS tells the current one, they must match (#99: a pid reused by another process
- * doesn't hold the lock forever). When the start time can't be told, it counts as running (fail closed: the error
- * names the lock file, to delete when nothing is rotating).
+ * the process's start key (Linux ticks plus boot id, #104) and the OS tells the current one, they must match
+ * exactly: a wall-clock step can't fake a match or a mismatch. Otherwise the recorded start time (ms) is compared
+ * as before (#99: a pid reused by another process doesn't hold the lock forever). When the start time can't be
+ * told, it counts as running (fail closed: the error names the lock file, to delete when nothing is rotating).
  */
 function lockLive(rec: LockRecord): boolean {
   if (!running(rec.pid)) return false;
+  const same = processStartedAs(rec.pid, asStartKey(rec));
+  if (same !== undefined) return same;
   if (rec.started === undefined) return true;
   const now = processStartMs(rec.pid);
   return now === undefined || Math.abs(now - rec.started) < START_SLACK_MS;
@@ -137,16 +166,18 @@ async function sweepMarkers(home: string): Promise<void> {
  * The lock is created with O_EXCL and records the run (LockRecord). A lock left by a run that no longer runs
  * (lockLive), or an empty one older than EMPTY_STALE_MS, is taken over, exclusively (#99): the run first creates,
  * with O_EXCL, a takeover marker named after the stale lock's exact content. Only the run that creates it removes the
- * lock, and only while the lock still holds that content; nothing else removes a lock with that content (its own run
- * is gone). Then it takes the lock with O_EXCL like any other run. So two runs taking over the same stale lock leave
- * exactly one owner: the other's marker fails, or (created after the first removed its marker, which is after the
- * first took the lock) it finds the first's live lock and refuses. A fresh run racing a takeover gets the lock or
- * doesn't, by O_EXCL. Every refusal names the lock file.
+ * lock, and only while the lock is still the same file it first read (sameLockFile, #104: content alone can't tell a
+ * stale empty lock from a fresh run's, which is also empty until it is written); nothing else removes a lock with
+ * that content (its own run is gone). Then it takes the lock with O_EXCL like any other run. So two runs taking over
+ * the same stale lock leave exactly one owner: the other's marker fails, or (created after the first removed its
+ * marker, which is after the first took the lock) it finds the first's live lock and refuses. A fresh run racing a
+ * takeover gets the lock or doesn't, by O_EXCL. Every refusal names the lock file.
  */
 export async function withRotationLock<T>(home: string, fn: () => Promise<T>): Promise<T> {
   const file = rotationLockOf(home);
   const started = processStartMs(process.pid) ?? Math.round(Date.now() - process.uptime() * 1000);
-  const mine = `${JSON.stringify({ pid: process.pid, started, run: randomBytes(16).toString("hex"), at: Date.now() })}\n`;
+  const key = processStartKey(process.pid);
+  const mine = `${JSON.stringify({ pid: process.pid, started, ...(key ? { ticks: key.ticks, boot: key.bootId } : {}), run: randomBytes(16).toString("hex"), at: Date.now() })}\n`;
   if (!(await createExclusive(file, mine))) {
     const cur = await readLock(file);
     if (cur.kind === "gone") {
@@ -168,7 +199,7 @@ export async function withRotationLock<T>(home: string, fn: () => Promise<T>): P
       }
       try {
         const now = await readLock(file);
-        if (now.kind === "read" && now.raw === raw) await rm(file, { force: true });
+        if (sameLockFile(cur, now)) await rm(file, { force: true });
         if (!(await createExclusive(file, mine))) throw lockBusy(file);
       } finally {
         await rm(marker, { force: true }).catch(() => undefined);

@@ -11,11 +11,13 @@
 //     send of the same envelope is dropped by the recipient, and the outbox expires and is capped.
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { spawn } from "node:child_process";
 import { writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { App } from "../app.js";
 import { CliError } from "../errors.js";
 import { enqueue, flushOutbox, OUTBOX_MAX, OUTBOX_MAX_BYTES, OUTBOX_PER_RECIPIENT, OUTBOX_RECIPIENT_BYTES, OUTBOX_STUCK_MS, OUTBOX_TTL_MS, OUTBOX_WINDOW, recipientShare } from "../outbox.js";
+import { processStartKey } from "../procstart.js";
 import { markRunning, sessionEnded } from "../running.js";
 import { sendMessage, sessionRef, OFFLINE_TARGET_MS } from "../sessions.js";
 import { sessKey } from "../state.js";
@@ -339,6 +341,26 @@ describe("offline peers and an offline sender", () => {
     expect(sessionEnded(app, "../../etc/passwd")).toBe(false);
     expect(sessionEnded(app, "..")).toBe(false);
     await expect(markRunning(app, "../x")).rejects.toThrow(/not a session id/);
+  });
+
+  it.skipIf(process.platform !== "linux")("O4: a watch marker's start key decides, even when its ms start disagrees (#104)", async () => {
+    // A live process other than this one, so sessionEnded reaches the start comparison.
+    const kid = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+    try {
+      const app = await ann.app();
+      const key = processStartKey(kid.pid!);
+      expect(key).toBeDefined();
+      mkdirSync(join(ann.home, "cursors"), { recursive: true });
+      // Same pid, matching key, wrong ms start: the key says it is the same process, so not ended.
+      writeFileSync(join(ann.home, "cursors", "a2.watch"), JSON.stringify({ pid: kid.pid, started: 1, ticks: key!.ticks, boot: key!.bootId }));
+      expect(sessionEnded(app, "a2")).toBe(false);
+      // Same pid, same ms start, wrong ticks: the key says it is another process, so ended.
+      writeFileSync(join(ann.home, "cursors", "a2.watch"), JSON.stringify({ pid: kid.pid, started: 1, ticks: key!.ticks + 1, boot: key!.bootId }));
+      expect(sessionEnded(app, "a2")).toBe(true);
+    } finally {
+      kid.kill();
+      await new Promise((r) => kid.once("exit", r));
+    }
   });
 
   // pre-release re-review lows (P1-P5).

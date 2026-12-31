@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// @peer2peer/core 0.1.6 7cfbfde8fa52e611
+// @peer2peer/core 0.1.6 bf5161401b64390c
 import { createRequire as __p2pCreateRequire } from "node:module";
 const require = __p2pCreateRequire(import.meta.url);
 var __create = Object.create;
@@ -13568,17 +13568,56 @@ var init_transient = __esm({
 // packages/p2p/src/procstart.ts
 import { execFileSync as execFileSync3 } from "node:child_process";
 import { existsSync as existsSync4, readFileSync as readFileSync10 } from "node:fs";
-function linuxStartMs(pid) {
+function linuxStartTicks(pid) {
   const stat4 = readFileSync10(`/proc/${pid}/stat`, "utf8");
   const fields = stat4.slice(stat4.lastIndexOf(")") + 2).split(" ");
   const ticks = Number(fields[19]);
-  if (!Number.isFinite(ticks)) return void 0;
+  return Number.isFinite(ticks) ? ticks : void 0;
+}
+function linuxStartMs(pid) {
+  const ticks = linuxStartTicks(pid);
+  if (ticks === void 0) return void 0;
   if (bootMs === void 0) {
     const m = /^btime (\d+)$/m.exec(readFileSync10("/proc/stat", "utf8"));
     if (!m) return void 0;
     bootMs = Number(m[1]) * 1e3;
   }
   return bootMs + ticks / 100 * 1e3;
+}
+function linuxBootId() {
+  if (!bootIdRead) {
+    bootIdRead = true;
+    try {
+      const id2 = readFileSync10("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      cachedBootId = id2 === "" ? void 0 : id2;
+    } catch {
+      cachedBootId = void 0;
+    }
+  }
+  return cachedBootId;
+}
+function processStartKey(pid) {
+  if (process.platform !== "linux") return void 0;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return void 0;
+  try {
+    const ticks = linuxStartTicks(pid);
+    const bootId = linuxBootId();
+    if (ticks === void 0 || bootId === void 0) return void 0;
+    return { ticks, bootId };
+  } catch {
+    return void 0;
+  }
+}
+function asStartKey(o) {
+  if (!o || typeof o.ticks !== "number" || !Number.isSafeInteger(o.ticks) || o.ticks < 0) return void 0;
+  if (typeof o.boot !== "string" || o.boot === "") return void 0;
+  return { ticks: o.ticks, bootId: o.boot };
+}
+function processStartedAs(pid, recorded) {
+  if (recorded === void 0) return void 0;
+  const live = processStartKey(pid);
+  if (live === void 0) return void 0;
+  return live.ticks === recorded.ticks && live.bootId === recorded.bootId;
 }
 function psStartMs(pid) {
   if (!PS) return void 0;
@@ -13606,10 +13645,11 @@ function lookup(pid) {
   }
   return void 0;
 }
-var bootMs, PS, CACHE_MS, CACHE_MAX, cache2;
+var bootMs, cachedBootId, bootIdRead, PS, CACHE_MS, CACHE_MAX, cache2;
 var init_procstart = __esm({
   "packages/p2p/src/procstart.ts"() {
     "use strict";
+    bootIdRead = false;
     PS = ["/bin/ps", "/usr/bin/ps"].find((p) => existsSync4(p));
     CACHE_MS = 5e3;
     CACHE_MAX = 256;
@@ -13623,7 +13663,8 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join as join12 } from "node:path";
 async function markRunning(app, sid) {
   await mkdir(join12(app.home, "cursors"), { recursive: true, mode: 448 });
-  await writeFile(markerPath(app, sid), JSON.stringify({ pid: process.pid, started: STARTED }), { mode: 384 });
+  const key = processStartKey(process.pid);
+  await writeFile(markerPath(app, sid), JSON.stringify({ pid: process.pid, started: STARTED, ...key ? { ticks: key.ticks, boot: key.bootId } : {} }), { mode: 384 });
 }
 async function unmarkRunning(app, sid) {
   try {
@@ -13654,6 +13695,8 @@ function sessionEnded(app, sid) {
   if (m.pid === process.pid) return false;
   if (!alive(m.pid)) return true;
   if (typeof m.started !== "number") return false;
+  const same3 = processStartedAs(m.pid, asStartKey(m));
+  if (same3 !== void 0) return !same3;
   const started = processStartMs(m.pid);
   return started !== void 0 && Math.abs(started - m.started) >= START_SLACK_MS;
 }
@@ -22281,6 +22324,9 @@ import { randomBytes as randomBytes12, createHash as createHash7 } from "node:cr
 import { constants as constants2 } from "node:fs";
 import { open as open4, readdir as readdir2, rm as rm2, writeFile as writeFile2 } from "node:fs/promises";
 import { join as join19 } from "node:path";
+function sameLockFile(before, now) {
+  return before.kind === "read" && now.kind === "read" && now.raw === before.raw && now.dev === before.dev && now.ino === before.ino && now.mtimeMs === before.mtimeMs;
+}
 async function readLock2(file) {
   let fh;
   try {
@@ -22301,7 +22347,7 @@ async function readLock2(file) {
       n += bytesRead;
       if (n > MAX_LOCK_BYTES) throw lockError(file, `${file} is larger than a rotation lock`);
     }
-    return { kind: "read", raw: buf.subarray(0, n).toString("utf8"), mtimeMs: st.mtimeMs };
+    return { kind: "read", raw: buf.subarray(0, n).toString("utf8"), mtimeMs: st.mtimeMs, dev: st.dev, ino: st.ino };
   } finally {
     await fh.close();
   }
@@ -22315,7 +22361,12 @@ function parseLock2(raw) {
   try {
     const o = JSON.parse(t2);
     if (!o || typeof o !== "object" || typeof o.pid !== "number" || !Number.isSafeInteger(o.pid) || o.pid <= 0) return void 0;
-    return { pid: o.pid, ...typeof o.started === "number" && Number.isFinite(o.started) ? { started: o.started } : {} };
+    const key = asStartKey(o);
+    return {
+      pid: o.pid,
+      ...typeof o.started === "number" && Number.isFinite(o.started) ? { started: o.started } : {},
+      ...key ? { ticks: key.ticks, boot: key.bootId } : {}
+    };
   } catch {
     return void 0;
   }
@@ -22330,6 +22381,8 @@ function running(pid) {
 }
 function lockLive(rec2) {
   if (!running(rec2.pid)) return false;
+  const same3 = processStartedAs(rec2.pid, asStartKey(rec2));
+  if (same3 !== void 0) return same3;
   if (rec2.started === void 0) return true;
   const now = processStartMs(rec2.pid);
   return now === void 0 || Math.abs(now - rec2.started) < START_SLACK_MS2;
@@ -22353,7 +22406,8 @@ async function sweepMarkers(home) {
 async function withRotationLock(home, fn) {
   const file = rotationLockOf(home);
   const started = processStartMs(process.pid) ?? Math.round(Date.now() - process.uptime() * 1e3);
-  const mine = `${JSON.stringify({ pid: process.pid, started, run: randomBytes12(16).toString("hex"), at: Date.now() })}
+  const key = processStartKey(process.pid);
+  const mine = `${JSON.stringify({ pid: process.pid, started, ...key ? { ticks: key.ticks, boot: key.bootId } : {}, run: randomBytes12(16).toString("hex"), at: Date.now() })}
 `;
   if (!await createExclusive(file, mine)) {
     const cur = await readLock2(file);
@@ -22374,7 +22428,7 @@ async function withRotationLock(home, fn) {
       }
       try {
         const now = await readLock2(file);
-        if (now.kind === "read" && now.raw === raw) await rm2(file, { force: true });
+        if (sameLockFile(cur, now)) await rm2(file, { force: true });
         if (!await createExclusive(file, mine)) throw lockBusy(file);
       } finally {
         await rm2(marker, { force: true }).catch(() => void 0);
@@ -26295,6 +26349,8 @@ function claimAlive(c) {
   if (c.host !== HOST) return void 0;
   if (c.pid === process.pid && (c.started === void 0 || Math.abs(c.started - STARTED2) < START_SLACK_MS3)) return inFlight.has(c.token);
   if (!pidAlive2(c.pid)) return false;
+  const same3 = processStartedAs(c.pid, asStartKey(c));
+  if (same3 !== void 0) return same3;
   if (c.started === void 0) return true;
   const started = processStartMs(c.pid);
   return started === void 0 ? true : Math.abs(started - c.started) < START_SLACK_MS3;
@@ -26339,7 +26395,7 @@ async function processClaimed(app, env, relay, token) {
     store: app.store,
     resolveIdentity: (u) => app.discover(u, [relay]),
     onWarning: (m) => app.io.err(`warning: ${sanitizePeerText(m, 300)}`),
-    replayClaim: { claimant: { token, host: HOST, pid: process.pid, started: STARTED2 }, isAlive: claimAlive, retryable: isTransient }
+    replayClaim: { claimant: { token, host: HOST, pid: process.pid, started: STARTED2, ...SELF_KEY ? { ticks: SELF_KEY.ticks, boot: SELF_KEY.bootId } : {} }, isAlive: claimAlive, retryable: isTransient }
   });
   if (!r.ok && r.reason === "replay-in-progress") return "keep";
   if (!r.ok && r.reason === "gave-up") {
@@ -26424,7 +26480,7 @@ function receiving(app) {
   app.onAbandon = () => abandonInFlight(app);
   return app;
 }
-var DUPLICATE, HOST, STARTED2, START_SLACK_MS3, PROCESS_TOKEN, attempts, inFlight, running2, abandoned, ENVELOPE_TIMEOUT_MS;
+var DUPLICATE, HOST, STARTED2, SELF_KEY, START_SLACK_MS3, PROCESS_TOKEN, attempts, inFlight, running2, abandoned, ENVELOPE_TIMEOUT_MS;
 var init_inbound = __esm({
   "packages/p2p/src/inbound.ts"() {
     "use strict";
@@ -26444,6 +26500,7 @@ var init_inbound = __esm({
     DUPLICATE = /* @__PURE__ */ new Set(["replayed-seq", "replayed-nonce"]);
     HOST = hostname2();
     STARTED2 = Math.round(Date.now() - process.uptime() * 1e3);
+    SELF_KEY = processStartKey(process.pid);
     START_SLACK_MS3 = 2500;
     PROCESS_TOKEN = randomBytes13(9).toString("base64url");
     attempts = 0;
