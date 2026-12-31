@@ -8,6 +8,7 @@ import { main } from "./cli.js";
 import type { Io } from "./app.js";
 import { readAll } from "./stdin.js";
 import { runPicker } from "./prompt/tty.js";
+import { promptSecret } from "./prompt/secret.js";
 import { colorWanted } from "./tui/terminal.js";
 
 const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
@@ -31,19 +32,7 @@ const io: Io = {
             rl.close();
           }
         },
-        promptSecret: async (q: string) => {
-          // The answer isn't echoed (a backup phrase must not land in scrollback or a screen share).
-          process.stdout.write(q);
-          const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-          const out = rl as unknown as { _writeToOutput: (s: string) => void };
-          out._writeToOutput = () => {};
-          try {
-            return await rl.question("");
-          } finally {
-            rl.close();
-            process.stdout.write("\n");
-          }
-        },
+        promptSecret: (q: string) => promptSecret(q),
       }
     : {}),
   readStdin: (o) => readAll(process.stdin, { implicit: o?.implicit, hint: (m) => process.stderr.write(`p2p: ${m}\n`) }),

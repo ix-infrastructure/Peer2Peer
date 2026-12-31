@@ -30980,7 +30980,7 @@ var init_app = __esm({
 });
 
 // packages/p2p/src/bin.ts
-import { createInterface } from "node:readline/promises";
+import { createInterface as createInterface2 } from "node:readline/promises";
 
 // packages/p2p/src/cli.ts
 import { realpathSync as realpathSync8 } from "node:fs";
@@ -46663,6 +46663,26 @@ function runPicker(spec, input, output, o) {
   });
 }
 
+// packages/p2p/src/prompt/secret.ts
+import { createInterface } from "node:readline";
+function promptSecret(question, input = process.stdin, output = process.stdout) {
+  output.write(question);
+  const rl = createInterface({
+    input,
+    output,
+    terminal: true
+  });
+  rl._writeToOutput = () => {
+  };
+  return new Promise((resolve8, reject) => {
+    rl.once("close", () => reject(new Error("closed before an answer")));
+    rl.question("", (answer) => resolve8(answer));
+  }).finally(() => {
+    rl.close();
+    output.write("\n");
+  });
+}
+
 // packages/p2p/src/bin.ts
 var interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
 var agent = Boolean(process.env.CLAUDECODE || process.env.CODEX_THREAD_ID || process.env.CODEX_SESSION_ID);
@@ -46674,26 +46694,14 @@ var io = {
   err: (s2) => process.stderr.write(s2 + "\n"),
   ...interactive ? {
     prompt: async (q) => {
-      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      const rl = createInterface2({ input: process.stdin, output: process.stdout });
       try {
         return await rl.question(q);
       } finally {
         rl.close();
       }
     },
-    promptSecret: async (q) => {
-      process.stdout.write(q);
-      const rl = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-      const out = rl;
-      out._writeToOutput = () => {
-      };
-      try {
-        return await rl.question("");
-      } finally {
-        rl.close();
-        process.stdout.write("\n");
-      }
-    }
+    promptSecret: (q) => promptSecret(q)
   } : {},
   readStdin: (o) => readAll2(process.stdin, { implicit: o?.implicit, hint: (m) => process.stderr.write(`p2p: ${m}
 `) }),
