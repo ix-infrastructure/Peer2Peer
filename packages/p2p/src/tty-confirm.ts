@@ -7,16 +7,27 @@
 
 import { closeSync, openSync, readSync, writeSync } from "node:fs";
 
+/**
+ * The device paths of the controlling terminal. On Windows the `\\.\` device namespace is
+ * required: Node resolves a bare `CONIN$` or `CONOUT$` against the current folder.
+ */
+export function consoleDevicePaths(platform: NodeJS.Platform = process.platform): { input: string; output: string } {
+  return platform === "win32"
+    ? { input: "\\\\.\\CONIN$", output: "\\\\.\\CONOUT$" }
+    : { input: "/dev/tty", output: "/dev/tty" };
+}
+
 /** Asks `question` on the controlling terminal; true only for "yes". No terminal: false. */
 export async function confirmOnTty(question: string): Promise<boolean> {
   let inFd: number | undefined;
   let outFd: number | undefined;
+  const paths = consoleDevicePaths();
   try {
     if (process.platform === "win32") {
-      inFd = openSync("CONIN$", "r");
-      outFd = openSync("CONOUT$", "w");
+      inFd = openSync(paths.input, "r");
+      outFd = openSync(paths.output, "w");
     } else {
-      inFd = openSync("/dev/tty", "r+");
+      inFd = openSync(paths.input, "r+");
       outFd = inFd;
     }
   } catch {

@@ -29659,15 +29659,19 @@ var init_projects = __esm({
 
 // packages/p2p/src/tty-confirm.ts
 import { closeSync as closeSync3, openSync as openSync3, readSync, writeSync as writeSync2 } from "node:fs";
+function consoleDevicePaths(platform = process.platform) {
+  return platform === "win32" ? { input: "\\\\.\\CONIN$", output: "\\\\.\\CONOUT$" } : { input: "/dev/tty", output: "/dev/tty" };
+}
 async function confirmOnTty(question) {
   let inFd;
   let outFd;
+  const paths = consoleDevicePaths();
   try {
     if (process.platform === "win32") {
-      inFd = openSync3("CONIN$", "r");
-      outFd = openSync3("CONOUT$", "w");
+      inFd = openSync3(paths.input, "r");
+      outFd = openSync3(paths.output, "w");
     } else {
-      inFd = openSync3("/dev/tty", "r+");
+      inFd = openSync3(paths.input, "r+");
       outFd = inFd;
     }
   } catch {
