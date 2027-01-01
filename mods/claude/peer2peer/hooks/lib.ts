@@ -3665,10 +3665,12 @@ function guardTexts(input: unknown): string[] {
   const subject = READING_TOOLS.has(String(e.tool ?? '')) ? e : { file_path: e.file_path, notebook_path: e.notebook_path, path: e.path }
   // JSON: `\\` is one backslash in the input, `\"` a quote.
   // An empty quoted word (`rg -uuu '' <dir>`) stays a positional argument: `__empty__`.
+  // Quotes go, backticks stay: a backtick is a command boundary (see KEYCHAIN_SPLIT), and stripping
+  // it would merge a substitution into the command around it.
   const json = JSON.stringify(subject)
     .replace(/\\"/g, '"')
     .replace(/(^|[\s:])(?:''|"")(?=[\s,}]|$)/g, '$1__empty__')
-    .replace(/["'`]/g, '')
+    .replace(/["']/g, '')
     .toLowerCase()
 
   // Backslashes as `/` only where they are Windows paths (`C:\…`, `\\server\…`): elsewhere a
@@ -3928,21 +3930,30 @@ const KEYCHAIN_SPLIT = /\\n|\n|;|&&|\|\||\||&|`|\$\(|\)|\{|\}|,(?=[a-z_]+:)/
 
 /**
  * What may come before the program word of a command: the field name, `(`, `!`, a shell keyword
- * (`if`, `then`, `do`, …), a runner (`sudo`, `doas`, `nohup`, `nice`, `time`, `exec`, `command`,
- * `xargs`, `env` or `/usr/bin/env` with its settings, `timeout <n>`), or `sh -c` (any shell: the quotes
- * are already gone). Stripped one at a time.
+ * (`if`, `then`, `do`, …), an assignment (`FOO=1 security …`), a runner (`sudo`, `doas`, `nohup`,
+ * `nice`, `time`, `exec`, `command`, `eval`, `xargs`, `env` or `/usr/bin/env` with its settings,
+ * `timeout <n>`, `arch -arm64`, `caffeinate`, `stdbuf`, `setsid`), or `sh -c` (any shell: the quotes
+ * are already gone). Stripped one at a time, with no cap on how many: the sticky copy below advances
+ * an offset instead of slicing, so a long run of prefixes stays one pass.
  */
 const KEYCHAIN_PREFIX =
-  /^(?:command:|[\s(!]+|(?:if|then|do|else|elif|while|until|time|nohup|exec|command|builtin)\s+|(?:sudo|doas)\s+(?:-[a-z]*[ug]\s+\S+\s+|-\S+\s+)*|nice\s+(?:-n\s*\S+\s+|-\S+\s+)*|xargs\s+(?:-[a-z]*[ndlips]\s*\S+\s+|-\S+\s+)*|(?:\S*\/)?env\s+(?:-[a-z]*[ucs]\s+\S+\s+|-\S+\s+|[a-z_][a-z0-9_]*=\S*\s+)*|timeout\s+(?:-\S+\s+)*\S+\s+|(?:\S*\/)?(?:ba|z|da|k)?sh\s+(?:-[a-z]+\s+)*?-[a-z]*c\s+)/
+  /^(?:command:|[\s(!]+|(?:if|then|do|else|elif|while|until|time|nohup|exec|command|builtin)\s+|eval\s+(?:--\s+)?|(?:sudo|doas)\s+(?:-[a-z]*[ug]\s+\S+\s+|-\S+\s+)*|nice\s+(?:-n\s*\S+\s+|-\S+\s+)*|xargs\s+(?:-[a-z]*[ndlips]\s*\S+\s+|-\S+\s+)*|(?:\S*\/)?env\s+(?:-[a-z]*[ucs]\s+\S+\s+|-\S+\s+|[a-z_][a-z0-9_]*=\S*\s+)*|timeout\s+(?:-\S+\s+)*\S+\s+|(?:\S*\/)?arch\s+(?:-arch\s+\S+\s+|-\S+\s+)*|(?:\S*\/)?caffeinate\s+(?:-[tw]\s*\S+\s+|-\S+\s+)*|(?:\S*\/)?stdbuf\s+(?:-[ioe]\s*\S+\s+|-\S+\s+)*|(?:\S*\/)?setsid\s+(?:-\S+\s+)*|[a-z_][a-z0-9_]*=\S*\s+|(?:\S*\/)?(?:ba|z|da|k)?sh\s+(?:-[a-z]+\s+)*?-[a-z]*c\s+)/
+const KEYCHAIN_PREFIX_Y = new RegExp(KEYCHAIN_PREFIX.source.slice(1), 'y')
 
 /** The program word is a keychain tool: macOS `security`, libsecret's `secret-tool`, Windows' `cmdkey`, PowerShell; bare or by any path. */
 const KEYCHAIN_PROGRAM = /^(?:\S*\/)?(?:security|secret-tool|cmdkey(?:\.exe)?|powershell(?:\.exe)?|pwsh(?:\.exe)?)(?=\s|$)/
+/** A keychain tool named anywhere in the line (the script a shell is fed may name it in another command). */
+const KEYCHAIN_TOOL_WORD = /(?:^|[\s\/=:])(?:security|secret-tool|cmdkey(?:\.exe)?|powershell(?:\.exe)?|pwsh(?:\.exe)?)(?=[\s;|&<>()},]|$)/
+/** The program word is a shell that can be fed a script on stdin. */
+const KEYCHAIN_SHELL = /^(?:\S*\/)?(?:ba|z|da|k)?sh(?=\s|$)/
 
 /** The credential APIs a script calls by name (PowerShell, python's keyring, our own helper). */
 const KEYCHAIN_API = /credread|p2pcred|get-storedcredential|passwordvault|secretstorage|keyring\.(?:get|set|delete)_password/
 
 /** p2p's items: by name (the service and the label start with `peer2peer-keys`), or by a device id as the account (`-a d_…`, `-wa d_…`, `account d_…`). */
 const KEYCHAIN_ITEM = /peer2peer-keys|(?:^|\s)-[a-z]*a\s*d_[a-z2-7]{26}\b|\saccount\s+d_[a-z2-7]{26}\b/
+/** p2p's item name or a device id, anywhere. */
+const KEYCHAIN_NAME = /peer2peer-keys|\bd_[a-z2-7]{26}\b/
 /** A device id anywhere (an API call's argument). */
 const KEYCHAIN_DID = /\bd_[a-z2-7]{26}\b/
 
@@ -3953,23 +3964,51 @@ const KEYCHAIN_DUMP = /\bdump-keychain\b|\bsearch\b.*\s--all\b/
  * Whether one command of `text` reaches p2p's keychain items: a keychain tool as its program word (after
  * any of the prefixes above) naming p2p's items or a device id, or dumping every item; or a credential
  * API called with p2p's item names or a device id. Judged per command, so `security list-keychains; rg
- * peer2peer-keys src` is two harmless commands. Best effort, like every guard here: a name built at run
- * time, an alias, a function or a script file gets past it.
+ * peer2peer-keys src` is two harmless commands. The one exception: a command that takes its arguments
+ * from somewhere else on the line (a variable, a `$( … )` or backtick substitution, `security -i` or another stdin, `xargs`)
+ * is judged against the whole line, because the item name can sit in the command that feeds it
+ * (`S=peer2peer-keys-…; security find-generic-password -s $S -w`, `echo find-generic-password -s
+ * peer2peer-keys-… | security -i`). A shell fed a script the same way (`… | sh`, `bash <<< …`), and
+ * `eval` or `sh -c` running a variable, get the same whole-line check for a keychain tool naming
+ * p2p's items. Best effort, like every guard here: a name built at run time, an alias, a function or
+ * a script file gets past it.
  */
 export function keychainAccess(text: string): boolean {
-  for (const raw of text.split(KEYCHAIN_SPLIT)) {
-    let seg = raw
+  const nameInText = KEYCHAIN_NAME.test(text)
+  const dumpInText = KEYCHAIN_DUMP.test(text)
+  const toolInText = KEYCHAIN_TOOL_WORD.test(text) || KEYCHAIN_API.test(text)
+  // Split keeping the separators: a `|` before a command is its stdin, a `$(` after it is a
+  // substitution in its arguments, and neither is visible in the command alone.
+  const parts = text.split(new RegExp(`(${KEYCHAIN_SPLIT.source})`))
+  for (let i = 0; i < parts.length; i += 2) {
+    const raw = parts[i] ?? ''
+    const before = parts[i - 1] ?? ''
+    const after = parts[i + 1] ?? ''
+    let at = 0
     let xargs = false
-    for (let i = 0; i < 16; i++) {
-      const m = KEYCHAIN_PREFIX.exec(seg)
+    let runner = false
+    for (;;) {
+      KEYCHAIN_PREFIX_Y.lastIndex = at
+      const m = KEYCHAIN_PREFIX_Y.exec(raw)
       if (!m || m[0] === '') break
       if (m[0].startsWith('xargs')) xargs = true
-      seg = seg.slice(m[0].length)
+      if (/^eval\s/.test(m[0]) || /^(?:\S*\/)?(?:ba|z|da|k)?sh\s+(?:-[a-z]+\s+)*?-[a-z]*c\s+$/.test(m[0])) runner = true
+      at += m[0].length
     }
-    // Under xargs the arguments come from an earlier command (`echo peer2peer-keys-… | xargs security …`): the whole line counts.
-    const args = xargs ? text : seg
-    if (KEYCHAIN_PROGRAM.test(seg) && (KEYCHAIN_ITEM.test(args) || /peer2peer-keys|\bd_[a-z2-7]{26}\b/.test(args) || KEYCHAIN_DUMP.test(seg))) return true
-    if (KEYCHAIN_API.test(seg) && (/peer2peer-keys/.test(seg) || KEYCHAIN_DID.test(seg))) return true
+    const seg = raw.slice(at)
+    // Piped into: `… | cmd`, or `… |& cmd` (the split leaves an empty command between `|` and `&`).
+    const piped = before === '|' || (before === '&' && parts[i - 2] === '' && parts[i - 3] === '|')
+    const indirect = xargs || piped || after === '$(' || after === '`' || seg.includes('$') || seg.includes('<') || /(?:^|\s)-i(?=\s|$)/.test(seg)
+    if (KEYCHAIN_PROGRAM.test(seg) && (KEYCHAIN_ITEM.test(seg) || KEYCHAIN_NAME.test(seg) || KEYCHAIN_DUMP.test(seg) || (indirect && (nameInText || dumpInText)))) return true
+    if (KEYCHAIN_API.test(seg) && (/peer2peer-keys/.test(seg) || KEYCHAIN_DID.test(seg) || (seg.includes('$') && nameInText))) return true
+    // A shell with no script argument reads its script from stdin (`… | sh`, `bash -s`); a here-string,
+    // a heredoc or a redirect (`bash <<< …`, `sh < file`) feeds it the same way. `eval $CMD` and
+    // `sh -c $CMD` run a command held in a variable. In each case the script can be written in
+    // another command of the line, so the whole line counts.
+    const rest = seg.replace(KEYCHAIN_SHELL, '').trim()
+    const shellFed = KEYCHAIN_SHELL.test(seg) && (seg.includes('<') || (piped && rest.split(/\s+/).every(w => w === '' || w.startsWith('-'))))
+    const runnerVar = runner && (seg.includes('$') || after === '$(' || after === '`')
+    if ((shellFed || runnerVar) && toolInText && (nameInText || dumpInText)) return true
   }
 
   return false

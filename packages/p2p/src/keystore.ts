@@ -997,7 +997,10 @@ export async function moveKeysToFiles(store: KeyStoreBackend): Promise<MoveResul
  */
 export async function finishPendingMove(store: KeyStoreBackend): Promise<string | undefined> {
   // Wipe files an interrupted move left (Windows' way of overwriting the old keys.json): finished now.
-  await sweepWipeLeftovers(store.home);
+  // The sweep runs under the state lock, like every other sweep: outside it, this could unlink the
+  // wipe link of a concurrent replaceKeysFile before that run zeroes it, and the old bytes would
+  // stay on disk. With no leftovers there is no sweep, and no lock is taken on load.
+  if (wipeLeftovers(store.home).length > 0) await store.withLock(() => sweepWipeLeftovers(store.home));
   let backend: KeyBackend;
   try {
     backend = configuredBackend(store.home);
