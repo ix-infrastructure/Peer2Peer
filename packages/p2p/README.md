@@ -62,6 +62,7 @@ On a terminal, `p2p` alone and `p2p relays` connect to your own relays (bounded)
 | Command | What it does |
 |---|---|
 | `version [--json]` | CLI version, protocol minor, advertised capabilities and Node.js version. Works offline without an identity. `--version` still prints only the package version. |
+| `completion <bash\|zsh\|fish>` | Print a shell completion script for `p2p`, generated from the command tree (subcommands and flags; hidden commands such as `home` are left out). Works offline without an identity. |
 | `setup [--name n] [--relay url]… [--backup-file [path] \| --print-backup \| --no-backup] [--ix] [--sandbox]` | The friendly `init`: the name defaults to your OS user name, and relays come from the defaults. Interactively it offers to save the backup phrase to a 0600 file (default `<home>/backup-phrase.txt`, never overwritten) or print it. It is idempotent: on a home that already has an identity it changes nothing and reports `created: false`. **Ix is optional and recommended; Peer2Peer never installs it for you.** Without the Ix CLI, setup at your terminal says what Ix adds and asks `Install Ix? [y/N]` (default No): a yes prints the install command for you to run yourself, a no is remembered (`"ixDeclined": true` in config.json) and not asked again; `--ix` asks again. It never offers Ix with `--json`, with `CI` set, without a terminal, or inside an agent's session; `--json` reports `ix.installed`, `ix.recommended` and `ix.install` (the command) instead. With Ix and `@peer2peer/ext-ix` both installed, a new install (or `--ix`) asks you on your terminal (or takes the Claude mod's typed `/peers setup`) before enabling the `ix` extension; never from inside an agent's session. An existing install is never changed silently: it gets a one-time notice at a terminal instead. |
 | `sandbox` / `sandbox enable [--claude] [--codex] [--yes] [--codex-base read-only\|workspace]` | Whether your agents' sandboxes (Claude Code, Codex) deny their commands read and write access to `P2P_HOME`, and the fix (`sandbox`, read-only; `doctor` shows the same, with the session's project settings and, on Linux, bubblewrap). `sandbox enable` adds the deny to your own config, asking about each agent on its own (what changes, how to undo it, exactly what is written; default Yes): Claude Code's user `settings.json` (`sandbox.enabled`, `autoAllowBashIfSandboxed: false` unless you set it, `allowUnsandboxedCommands: false`, `filesystem.denyRead`/`denyWrite`, and `Read`/`Edit` deny rules) and Codex's `config.toml` (a permissions profile, never broader than your current sandbox, that denies `P2P_HOME`; with no sandbox configured it extends `:read-only` unless `--codex-base workspace`). Each file is backed up beside itself (`<file>.p2p-backup-<time>`, 0600), nothing is written if it changed after it was shown, everything else is kept, and a second run changes nothing. `setup` at your terminal, and `codex install --write`, offer it once; a no is remembered per agent (`"sandboxDeclined"` in config.json) and `setup --sandbox` (or `sandbox enable`) asks again. Only you run it, in your own terminal: refused inside an agent's session, when p2p can't read its process tree, from a front end even with its token, and with `--yes` on Windows. See docs/security/threat-model.md. |
 | `init [--name n] [--relay url]… [--yes]` | Creates the identity key and the first device (a key holder), and publishes document v1. It strongly prompts for a backup or a second key holder (§2.5). `--yes` skips the prompt but still warns. |
@@ -144,6 +145,25 @@ For `--session S`, `watch` prints:
 - every contact, circle and held event.
 
 The cursor (`<home>/cursors/<sid>.cursor`) advances only after a line reaches stdout. Exit codes: 0 on SIGINT, SIGTERM or a closed reader (EPIPE), and 1 on a fatal error (bad usage, no identity, every relay refusing this device).
+
+## Shell completions
+
+`p2p completion <shell>` prints a completion script to stdout, generated from the command tree, so new commands and flags need no edit to the script. Install it once for your shell:
+
+```sh
+# bash
+mkdir -p ~/.local/share/bash-completion/completions
+p2p completion bash > ~/.local/share/bash-completion/completions/p2p
+
+# zsh
+mkdir -p ~/.zfunc
+p2p completion zsh > ~/.zfunc/_p2p
+# add to ~/.zshrc if not already there: fpath=(~/.zfunc $fpath); autoload -Uz compinit; compinit
+
+# fish
+mkdir -p ~/.config/fish/completions
+p2p completion fish > ~/.config/fish/completions/p2p.fish
+```
 
 ## Configuration and state
 

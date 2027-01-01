@@ -47,6 +47,7 @@ import type { Terminal } from "./tui/terminal.js";
 
 import { VERSION } from "./version.js";
 import { CLI_CAPS, PROTO_MINOR } from "./features.js";
+import { COMPLETION_SHELLS, completionScript } from "./completion.js";
 export { VERSION };
 
 /** How long a command that ran out of time waits for in-flight sends and writes to settle. */
@@ -269,6 +270,18 @@ export function buildProgram(deps: ProgramDeps): Command {
     .action((o: { json?: boolean }) => {
       const info = { version: VERSION, protocol: "p2p/v3", protoMinor: PROTO_MINOR, caps: [...CLI_CAPS], node: process.version };
       io.out(o.json ? safeJson(info) : `p2p ${VERSION} · protocol 3.${PROTO_MINOR} · node ${process.version}\n${CLI_CAPS.join(", ")}`);
+    });
+
+  program.command("completion <shell>")
+    .description("Print a shell completion script (bash, zsh or fish) to stdout")
+    .action((shell: string) => {
+      const script = completionScript(program, shell);
+      if (script === undefined) {
+        io.err(`p2p: unknown shell '${shell}': use ${COMPLETION_SHELLS.join(", ")}`);
+        process.exitCode = 1;
+        return;
+      }
+      io.out(script);
     });
 
   /** Runs one command: JSON or human output, exit code 1 on failure. */
@@ -2506,7 +2519,7 @@ export async function main(argvIn: string[], deps: ProgramDeps): Promise<number>
   if (argv.length === 0 && deps.io.pretty && !deps.noInput) argv = ["home"];
   // Built-in inspections need no extension: loading one records where it came from
   // (<home>/extension-locations.json) and runs its code, so it is skipped.
-  const isInspection = ["doctor", "version"].includes(argv.find((a) => !a.startsWith("-")) ?? "");
+  const isInspection = ["doctor", "version", "completion"].includes(argv.find((a) => !a.startsWith("-")) ?? "");
   const extensions = deps.extensions ?? (isInspection ? new ExtensionRegistry() : await loadInstalled(deps));
   const program = buildProgram({ ...deps, extensions });
   process.exitCode = 0;

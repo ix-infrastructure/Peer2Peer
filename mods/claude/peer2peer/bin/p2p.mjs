@@ -44710,6 +44710,204 @@ function prettyHome(d, p) {
 // packages/p2p/src/cli.ts
 init_version();
 init_features();
+
+// packages/p2p/src/completion.ts
+var COMPLETION_SHELLS = ["bash", "zsh", "fish"];
+function isHidden(cmd) {
+  const name2 = cmd.name();
+  return Boolean(cmd._hidden) || name2 === "help" || name2.startsWith("_");
+}
+function flagsOf(cmd, root) {
+  const flags = /* @__PURE__ */ new Set();
+  for (const option of cmd.options) {
+    if (option.hidden) continue;
+    if (option.short) flags.add(option.short);
+    if (option.long) flags.add(option.long);
+  }
+  flags.add("-h");
+  flags.add("--help");
+  if (root) {
+    flags.add("-V");
+    flags.add("--version");
+  }
+  return [...flags];
+}
+function treeOf(program2) {
+  const nodes = [];
+  const visit = (cmd, path2) => {
+    const children = cmd.commands.filter((child) => !isHidden(child));
+    nodes.push({ path: path2, commands: children.map((child) => child.name()), flags: flagsOf(cmd, path2 === "") });
+    for (const child of children) visit(child, path2 ? `${path2} ${child.name()}` : child.name());
+  };
+  visit(program2, "");
+  return nodes;
+}
+function posixQuote(text2) {
+  return `'${text2.replace(/'/g, `'\\''`)}'`;
+}
+function fishQuote(text2) {
+  return `'${text2.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
+}
+function bashScript(tree) {
+  const children = tree.map((node) => `    ${node.path === "" ? '""' : posixQuote(node.path)}) printf '%s\\n' ${node.commands.map(posixQuote).join(" ") || "''"} ;;`).join("\n");
+  const flags = tree.map((node) => `    ${node.path === "" ? '""' : posixQuote(node.path)}) printf '%s\\n' ${node.flags.map(posixQuote).join(" ")} ;;`).join("\n");
+  return `# bash completion for p2p
+# Install: p2p completion bash > ~/.local/share/bash-completion/completions/p2p
+_p2p_children() {
+  case "$1" in
+${children}
+    *) : ;;
+  esac
+}
+
+_p2p_flags() {
+  case "$1" in
+${flags}
+    *) : ;;
+  esac
+}
+
+_p2p_completions() {
+  local cur path word next candidate i
+  COMPREPLY=()
+  cur="\${COMP_WORDS[COMP_CWORD]}"
+  path=""
+  for ((i = 1; i < COMP_CWORD; i++)); do
+    word="\${COMP_WORDS[i]}"
+    case "$word" in
+      -*) continue ;;
+    esac
+    next=""
+    for candidate in $(_p2p_children "$path"); do
+      if [ "$candidate" = "$word" ]; then
+        if [ -n "$path" ]; then next="$path $word"; else next="$word"; fi
+        break
+      fi
+    done
+    if [ -n "$next" ]; then path="$next"; fi
+  done
+  local candidates
+  candidates="$(_p2p_children "$path") $(_p2p_flags "$path")"
+  COMPREPLY=( $(compgen -W "$candidates" -- "$cur") )
+}
+
+complete -F _p2p_completions p2p`;
+}
+function zshScript(tree) {
+  const children = tree.map((node) => {
+    const values = node.commands.length ? node.commands.map(posixQuote).join(" ") : "";
+    return `    ${node.path === "" ? '""' : posixQuote(node.path)}) reply=(${values}) ;;`;
+  }).join("\n");
+  const flags = tree.map((node) => `    ${node.path === "" ? '""' : posixQuote(node.path)}) reply=(${node.flags.map(posixQuote).join(" ")}) ;;`).join("\n");
+  return `#compdef p2p
+# zsh completion for p2p
+# Install: p2p completion zsh > ~/.zfunc/_p2p
+#          fpath=(~/.zfunc $fpath); autoload -Uz compinit; compinit
+_p2p_children() {
+  case "$1" in
+${children}
+    *) reply=() ;;
+  esac
+}
+
+_p2p_flags() {
+  case "$1" in
+${flags}
+    *) reply=() ;;
+  esac
+}
+
+_p2p() {
+  local cur path word next candidate i
+  local -a reply candidates
+  cur="\${words[CURRENT]}"
+  path=""
+  for (( i = 2; i < CURRENT; i++ )); do
+    word="\${words[i]}"
+    [[ "$word" == -* ]] && continue
+    _p2p_children "$path"
+    next=""
+    for candidate in "\${reply[@]}"; do
+      if [[ "$candidate" == "$word" ]]; then
+        if [[ -n "$path" ]]; then next="$path $word"; else next="$word"; fi
+        break
+      fi
+    done
+    [[ -n "$next" ]] && path="$next"
+  done
+  _p2p_children "$path"
+  candidates=("\${reply[@]}")
+  _p2p_flags "$path"
+  candidates+=("\${reply[@]}")
+  compadd -- "\${candidates[@]}"
+}
+
+if [[ "\${funcstack[1]}" == "_p2p" ]]; then
+  _p2p "$@"
+else
+  compdef _p2p p2p
+fi`;
+}
+function fishScript(tree) {
+  const children = tree.map((node) => {
+    const values = node.commands.map(fishQuote).join(" ");
+    return `    case ${node.path === "" ? "''" : fishQuote(node.path)}
+      printf '%s\\n' ${values || "''"}`;
+  }).join("\n");
+  const flags = tree.map((node) => `    case ${node.path === "" ? "''" : fishQuote(node.path)}
+      printf '%s\\n' ${node.flags.map(fishQuote).join(" ")}`).join("\n");
+  return `# fish completion for p2p
+# Install: p2p completion fish > ~/.config/fish/completions/p2p.fish
+function __p2p_children
+  switch "$argv[1]"
+${children}
+    case '*'
+  end
+end
+
+function __p2p_flags
+  switch "$argv[1]"
+${flags}
+    case '*'
+  end
+end
+
+function __p2p_complete
+  set -l tokens (commandline -opc)
+  set -e tokens[1]
+  set -l path ''
+  for word in $tokens
+    string match -q -- '-*' $word; and continue
+    set -l next
+    for candidate in (__p2p_children "$path")
+      if test "$candidate" = "$word"
+        if test -n "$path"
+          set next "$path $word"
+        else
+          set next "$word"
+        end
+        break
+      end
+    end
+    if test -n "$next"
+      set path "$next"
+    end
+  end
+  __p2p_children "$path"
+  __p2p_flags "$path"
+end
+
+complete -c p2p -f -a '(__p2p_complete)'`;
+}
+function completionScript(program2, shell) {
+  const tree = treeOf(program2);
+  if (shell === "bash") return bashScript(tree);
+  if (shell === "zsh") return zshScript(tree);
+  if (shell === "fish") return fishScript(tree);
+  return void 0;
+}
+
+// packages/p2p/src/cli.ts
 var SETTLE_MS = 5e3;
 var realOps = { ...identity_exports, ...social_exports, ...circle_ops_exports, ...sessions_exports, ...codes_exports, ...rotation_exports, ...projects_exports, watch, doctor };
 var collect = (v, prev = []) => [...prev, v];
@@ -44835,6 +45033,15 @@ function buildProgram(deps) {
     const info = { version: VERSION, protocol: "p2p/v3", protoMinor: PROTO_MINOR, caps: [...CLI_CAPS], node: process.version };
     io2.out(o.json ? safeJson(info) : `p2p ${VERSION} · protocol 3.${PROTO_MINOR} · node ${process.version}
 ${CLI_CAPS.join(", ")}`);
+  });
+  program2.command("completion <shell>").description("Print a shell completion script (bash, zsh or fish) to stdout").action((shell) => {
+    const script = completionScript(program2, shell);
+    if (script === void 0) {
+      io2.err(`p2p: unknown shell '${shell}': use ${COMPLETION_SHELLS.join(", ")}`);
+      process.exitCode = 1;
+      return;
+    }
+    io2.out(script);
   });
   const run = (fn, opts = {}) => async (...args) => {
     const cmd = args[args.length - 1];
@@ -46508,7 +46715,7 @@ async function main(argvIn, deps) {
     deps = { ...deps, noInput: true };
   }
   if (argv.length === 0 && deps.io.pretty && !deps.noInput) argv = ["home"];
-  const isInspection = ["doctor", "version"].includes(argv.find((a) => !a.startsWith("-")) ?? "");
+  const isInspection = ["doctor", "version", "completion"].includes(argv.find((a) => !a.startsWith("-")) ?? "");
   const extensions = deps.extensions ?? (isInspection ? new ExtensionRegistry() : await loadInstalled(deps));
   const program2 = buildProgram({ ...deps, extensions });
   process.exitCode = 0;
