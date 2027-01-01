@@ -34,7 +34,8 @@
 #     its platform package and checked against a sha512 committed below.
 #
 # Windows isn't in the gate matrix yet: the suites spawn POSIX shells and git
-# fixtures. The keystore (OS keychain) tests run on windows-latest in a job of their own (windows-keychain).
+# fixtures. The keystore (OS keychain) tests run on windows-latest in a job of their own (windows-keychain),
+# and the whole p2p suite runs there in a non-blocking job of its own (windows-p2p, #110).
 #
 # The internal self-hosted workflow (ci.yml, manual dispatch only) is removed
 # from the public repository at launch.
@@ -264,6 +265,38 @@ jobs:
         with:
           path: ${{ steps.npm-cache.outputs.dir }}
           key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  windows-p2p:
+    # The whole p2p test suite on Windows (#110). Non-blocking until known Windows failures are fixed
+    # or skipped with a reason and a follow-up issue; this job adds no skips. It runs on pull requests
+    # and dispatches, with contents: read and no secrets.
+    name: windows p2p tests (node 22)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    env:
+      NPM_CONFIG_AUDIT: "false"
+      NPM_CONFIG_FUND: "false"
+      NPM_CONFIG_UPDATE_NOTIFIER: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: "22"
+      - name: install and build (core, relay, codex-bridge, p2p installed)
+        run: |
+          set -euo pipefail
+          for p in core relay codex-bridge p2p; do
+            (cd "packages/$p" && npm ci --ignore-scripts)
+          done
+          for p in core relay codex-bridge; do
+            (cd "packages/$p" && npm run build)
+          done
+      - name: p2p test suite
+        working-directory: packages/p2p
+        run: npm test
 
   windows-keychain:
     # The OS keychain backend on Windows (packages/p2p/src/keystore.ts), end to end: the keystore tests,
